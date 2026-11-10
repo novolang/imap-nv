@@ -30,6 +30,10 @@ fn test_frames_are_cut_at_the_crlf_after_the_literals() [io]
     test.case("a literal that holds CR LF does not end the response")
     let crlf_in = "* 1 FETCH (BODY[] {4}\r\na\r\nb)\r\n"
     test.assert_eq(imapwire.frame_len(crlf_in), str.len(crlf_in))
+    test.case("a literal that ends in CR, followed by a LF that belongs to the line after it")
+    // The literal is `ab` and a CR; the LF after it starts the rest of the
+    // line, which has no CR LF yet, so the response is not whole.
+    test.assert_eq(imapwire.frame_len("* 1 FETCH ({3}\r\nab\r\n"), -1)
     test.case("two literals in one response")
     let two = "* 1 FETCH (BODY[1] {1}\r\nx BODY[2] {2}\r\nyz)\r\n"
     test.assert_eq(imapwire.frame_len(two), str.len(two))
