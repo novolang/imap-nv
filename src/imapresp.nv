@@ -387,7 +387,6 @@ pub fn status_info(r: ImapResponse, utf8: Bool) -> ?ImapStatus
             let items = imapwire.items_of(r.vals[1])
             if list.len(items) % 2 != 0
                 return None
-            var k = 0
             var messages = -1
             var recent = -1
             var uidnext = -1
@@ -396,7 +395,8 @@ pub fn status_info(r: ImapResponse, utf8: Bool) -> ?ImapStatus
             var size = -1
             var modseq = -1
             var deleted = -1
-            while k < list.len(items)
+            for g in list.range(0, list.len(items) / 2)
+                let k = g * 2
                 let key = str.upper(imapwire.text_of(items[k]))
                 let n = imapwire.num_of(items[k + 1])
                 if key == "MESSAGES"
@@ -415,7 +415,6 @@ pub fn status_info(r: ImapResponse, utf8: Bool) -> ?ImapStatus
                     modseq = n
                 elif key == "DELETED"
                     deleted = n
-                k = k + 2
             st = ImapStatus { mailbox: name, messages: messages, recent: recent, uidnext: uidnext,
                               uidvalidity: uidvalidity, unseen: unseen, size: size,
                               highestmodseq: modseq, deleted: deleted }
@@ -462,24 +461,28 @@ pub fn esearch_info(r: ImapResponse) -> ?ImapEsearch
         if list.len(c) >= 2
             tag = imapwire.text_of(c[1])
         k = 1
-    while k < list.len(r.vals)
-        let key = str.upper(imapwire.text_of(r.vals[k]))
-        if key == "UID"
-            uid = true
-            k = k + 1
-        elif k + 1 < list.len(r.vals)
-            if key == "MIN"
-                min = imapwire.num_of(r.vals[k + 1])
-            elif key == "MAX"
-                max = imapwire.num_of(r.vals[k + 1])
-            elif key == "COUNT"
-                count = imapwire.num_of(r.vals[k + 1])
-            elif key == "ALL"
-                if let Some(s) = imapseq.parse(imapwire.text_of(r.vals[k + 1]))
-                    all = s[:]
-            k = k + 2
-        else
-            k = k + 1
+    // The first position not yet consumed: a keyword other than UID takes
+    // the value after it, so that value is not read as a keyword.
+    var resume = k
+    for j in list.range(k, list.len(r.vals))
+        if j >= resume
+            let key = str.upper(imapwire.text_of(r.vals[j]))
+            if key == "UID"
+                uid = true
+                resume = j + 1
+            elif j + 1 < list.len(r.vals)
+                if key == "MIN"
+                    min = imapwire.num_of(r.vals[j + 1])
+                elif key == "MAX"
+                    max = imapwire.num_of(r.vals[j + 1])
+                elif key == "COUNT"
+                    count = imapwire.num_of(r.vals[j + 1])
+                elif key == "ALL"
+                    if let Some(s) = imapseq.parse(imapwire.text_of(r.vals[j + 1]))
+                        all = s[:]
+                resume = j + 2
+            else
+                resume = j + 1
     Some(ImapEsearch { tag: tag, uid: uid, min: min, max: max, count: count, all: all })
 
 // A namespace entry: a prefix and its hierarchy delimiter.

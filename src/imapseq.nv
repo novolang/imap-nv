@@ -137,11 +137,18 @@ pub fn count(set: [ImapRange], max: Int) -> Int
 // ```
 pub fn from_numbers(ns: [Int]) -> [ImapRange]
     var out: [ImapRange] = []
-    var i = 0
-    while i < list.len(ns)
-        var j = i
-        while j + 1 < list.len(ns) and ns[j + 1] == ns[j] + 1
-            j = j + 1
-        list.push(out, ImapRange { lo: ns[i], hi: ns[j] })
-        i = j + 1
+    var lo = 0
+    var hi = 0
+    var open = false
+    for n in ns
+        if open and n == hi + 1
+            hi = n
+        else
+            if open
+                list.push(out, ImapRange { lo: lo, hi: hi })
+            lo = n
+            hi = n
+            open = true
+    if open
+        list.push(out, ImapRange { lo: lo, hi: hi })
     out
