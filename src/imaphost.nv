@@ -1,0 +1,119 @@
+// imaphost.nv — a loop over a transport for a caller that wants one: send
+// what the session releases, read what the server says, feed the session,
+// until the command's tagged answer arrives.
+//
+// THIS IS THE ONE MODULE THAT DRIVES A TRANSPORT, and it is named in
+// `host_modules`.  It performs nothing itself: `ImapTransport[e]` is a trait
+// with an effect parameter (SPEC section 5.6), and each function here is
+// generic over it, so a function costs what the transport behind it costs: a
+// TLS stream from tls-nv is `[net]`, a `std.net` socket is `[io, net]`, and a
+// recorded exchange in a test is nothing.  The package opens no socket and
+// holds no TLS.
+//
+// THE FUNCTIONS.  `greet` reads the server's greeting.  `exec` queues a command,
+// sends it, and reads until its tagged answer, or until a continuation the
+// caller has to answer (the challenge of an AUTHENTICATE, the `+ idling` of an
+// IDLE).  `wait_for` reads on until a tag's answer.  `send_raw` sends bytes the
+// caller made: the answer to a challenge, `DONE`.
+//
+// A read that finds the connection closed ends the loop with a sentence.  There
+// is no timeout here: a read that waits is the transport's, and a transport
+// that wants a deadline makes its `imap_recv` answer None when it passes.
+
+use imapcmd
+use imapresp
+use imapsession
+
+// The two things a transport does.
+pub trait ImapTransport[e]
+    // Send the bytes.  Answers whether every byte went out.
+    fn imap_send(self, data: Str) -> Bool [e]
+    // Take the next bytes that arrive, or None when the connection is closed.
+    fn imap_recv(self) -> ?Str [e]
+
+// What a command run found.
+pub struct ImapRun
+    // The tag of the command.
+    tag: Str
+    // How the command ended: `IMAP_ST_OK`, `IMAP_ST_NO`, `IMAP_ST_BAD`; or
+    // `IMAP_ST_NONE` when the run stopped at a continuation the caller must
+    // answer.
+    status: Int
+    // The text after the status word, or the continuation's text.
+    text: Str
+    // The response code, if the answer had one (`has_code` says).
+    code: imapresp.ImapCode
+    // Whether the answer had a response code.
+    has_code: Bool
+    // Every response read, in order, the tagged answer last.
+    responses: [imapresp.ImapResponse]
+    // True when the run stopped at a continuation.
+    continued: Bool
+
+// Send everything the session releases.  Answers whether it all went out.
+fn flush<T: ImapTransport[e]>(t: T, var s: imapsession.ImapSession) -> Bool [e]
+    let out = imapsession.output(var s)
+    if out == ""
+        return true
+    t.imap_send(out)
+
+// Read until the answer to `tag` or a continuation the caller must answer.
+fn pump<T: ImapTransport[e]>(t: T, var s: imapsession.ImapSession,
+                             tag: Str) -> Result<ImapRun, Str> [e]
+    var seen: [imapresp.ImapResponse] = []
+    while true
+        if not flush(t, var s)
+            return Err("the transport could not send")
+        match t.imap_recv()
+            None       =>
+                return Err("the connection closed before the answer to ${tag}")
+            Some(data) =>
+                for r in imapsession.feed(var s, data)
+                    list.push(seen, r)
+                    if r.kind == imapresp.IMAP_CONT
+                        return Ok(ImapRun { tag: tag, status: imapresp.IMAP_ST_NONE, text: r.text,
+                                            code: r.code, has_code: r.has_code, responses: seen,
+                                            continued: true })
+                    if r.kind == imapresp.IMAP_TAGGED and r.tag == tag
+                        return Ok(ImapRun { tag: tag, status: r.status, text: r.text, code: r.code,
+                                            has_code: r.has_code, responses: seen, continued: false })
+    // cov: skip — the loop ends only by a return
+    Err("unreachable")
+
+// Read the server's greeting: the first untagged status.
+//
+// Answers the greeting response, or a sentence when the connection closes
+// first.
+pub fn greet<T: ImapTransport[e]>(t: T,
+                                  var s: imapsession.ImapSession) -> Result<imapresp.ImapResponse, Str> [e]
+    while not s.greeted
+        match t.imap_recv()
+            None       =>
+                return Err("the connection closed before the greeting")
+            Some(data) =>
+                let rs = imapsession.feed(var s, data)
+                if s.greeted and list.len(rs) > 0
+                    return Ok(rs[0])
+    // cov: skip — the loop ends only when the greeting has been returned
+    Err("no greeting")
+
+// Queue a command, send it and read until its tagged answer.
+//
+// The run stops early, with `continued` set, at a continuation the caller must
+// answer: the challenge of an AUTHENTICATE or the `+ idling` of an IDLE.
+// Answer with `send_raw` and read on with `wait_for`.
+pub fn exec<T: ImapTransport[e]>(t: T, var s: imapsession.ImapSession,
+                                 c: imapcmd.ImapCommand) -> Result<ImapRun, Str> [e]
+    match imapsession.queue(var s, c)
+        Err(m)  => Err(m)
+        Ok(tag) => pump(t, var s, tag)
+
+// Read on until the answer to `tag`.
+pub fn wait_for<T: ImapTransport[e]>(t: T, var s: imapsession.ImapSession,
+                                     tag: Str) -> Result<ImapRun, Str> [e]
+    pump(t, var s, tag)
+
+// Send bytes the caller made: a challenge response from
+// `imapsession.auth_response`, or `imapsession.finish_idle`.
+pub fn send_raw<T: ImapTransport[e]>(t: T, data: Str) -> Bool [e]
+    t.imap_send(data)

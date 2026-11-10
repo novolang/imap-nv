@@ -1,0 +1,269 @@
+// imapmbox.nv — the name of a mailbox on the wire: UTF-8 after `ENABLE
+// UTF8=ACCEPT` or in IMAP4rev2, and the modified UTF-7 of RFC 3501 section
+// 5.1.3 for a server that has not been asked for UTF-8.
+//
+// MODIFIED UTF-7.  A name is printable ASCII (0x20 to 0x7E) as it is, with
+// `&` written `&-`; any other run of characters is written `&`, the run in
+// UTF-16 big-endian, base64 with `,` where the usual alphabet has `/` and no
+// padding, and `-`.  So "Entwürfe" is `Entw&APw-rfe` and "日本語" is
+// `&ZeVnLIqe-`.  A character is never inside a shift when it is printable
+// ASCII, so there is one spelling of each name, and a name written another
+// way is refused when read.
+//
+// UTF-8.  Under `UTF8=ACCEPT` a name is UTF-8 as it is, in a quoted string or
+// a literal.  The server compares names in the form it stores them, and the
+// package does not normalise.
+
+// The 64 characters of the modified base64 alphabet.
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,"
+
+// The code points of a UTF-8 string, or None when it is not valid UTF-8: a
+// truncated sequence, an overlong form, a surrogate or a value above U+10FFFF.
+pub fn utf8_decode(s: Str) -> ?[Int]
+    var out: [Int] = []
+    let n = str.len(s)
+    var i = 0
+    while i < n
+        let b = str.byte_at_or(s, i, 0)
+        var need = 0
+        var cp = 0
+        var min = 0
+        if b < 0x80
+            cp = b
+        elif b >= 0xC2 and b <= 0xDF
+            need = 1
+            cp = b & 0x1F
+            min = 0x80
+        elif b >= 0xE0 and b <= 0xEF
+            need = 2
+            cp = b & 0x0F
+            min = 0x800
+        elif b >= 0xF0 and b <= 0xF4
+            need = 3
+            cp = b & 0x07
+            min = 0x10000
+        else
+            return None
+        if i + need >= n and need > 0
+            return None
+        for k in 1..need + 1
+            let c = str.byte_at_or(s, i + k, 0)
+            if (c & 0xC0) != 0x80
+                return None
+            cp = (cp << 6) | (c & 0x3F)
+        if cp < min or cp > 0x10FFFF or cp >= 0xD800 and cp <= 0xDFFF
+            return None
+        list.push(out, cp)
+        i = i + need + 1
+    Some(out)
+
+// Whether a code point is printable ASCII, the characters sent as they are.
+fn is_plain(cp: Int) -> Bool
+    cp >= 0x20 and cp <= 0x7E
+
+// The base64 text of a run of bytes in the modified alphabet, with no
+// padding.
+fn b64_encode(bs: [Int]) -> Str
+    var out: [Str] = []
+    var i = 0
+    while i < list.len(bs)
+        let b0 = bs[i]
+        var b1 = 0
+        var b2 = 0
+        let have = list.len(bs) - i
+        if have > 1
+            b1 = bs[i + 1]
+        if have > 2
+            b2 = bs[i + 2]
+        list.push(out, str.slice(B64, b0 >> 2, (b0 >> 2) + 1))
+        let v1 = ((b0 & 3) << 4) | (b1 >> 4)
+        list.push(out, str.slice(B64, v1, v1 + 1))
+        if have > 1
+            let v2 = ((b1 & 15) << 2) | (b2 >> 6)
+            list.push(out, str.slice(B64, v2, v2 + 1))
+        if have > 2
+            let v3 = b2 & 63
+            list.push(out, str.slice(B64, v3, v3 + 1))
+        i = i + 3
+    str.join(out, "")
+
+// The UTF-16 big-endian bytes of a run of code points.
+fn utf16_bytes(cps: [Int]) -> [Int]
+    var out: [Int] = []
+    for cp in cps
+        if cp >= 0x10000
+            let v = cp - 0x10000
+            let hi = 0xD800 + (v >> 10)
+            let lo = 0xDC00 + (v & 0x3FF)
+            list.push(out, hi >> 8)
+            list.push(out, hi & 0xFF)
+            list.push(out, lo >> 8)
+            list.push(out, lo & 0xFF)
+        else
+            list.push(out, cp >> 8)
+            list.push(out, cp & 0xFF)
+    out
+
+// A mailbox name in modified UTF-7, or None when the name is not valid UTF-8.
+//
+// ```novo
+// use imapmbox
+//
+// fn main() [io]
+//     println(imapmbox.utf7_encode("Entwürfe") ?? "none")   // Entw&APw-rfe
+// ```
+pub fn utf7_encode(name: Str) -> ?Str
+    match utf8_decode(name)
+        None      => None
+        Some(cps) =>
+            var out: [Str] = []
+            var i = 0
+            while i < list.len(cps)
+                let cp = cps[i]
+                if cp == 0x26
+                    list.push(out, "&-")
+                    i = i + 1
+                elif is_plain(cp)
+                    list.push(out, str.from_char(cp))
+                    i = i + 1
+                else
+                    var run: [Int] = []
+                    while i < list.len(cps) and not is_plain(cps[i])
+                        list.push(run, cps[i])
+                        i = i + 1
+                    list.push(out, "&" + b64_encode(utf16_bytes(run)) + "-")
+            Some(str.join(out, ""))
+
+// The value of a modified base64 character, or -1.
+fn b64_value(c: Int) -> Int
+    if c >= 'A' and c <= 'Z'
+        return c - 65
+    if c >= 'a' and c <= 'z'
+        return c - 97 + 26
+    if c >= '0' and c <= '9'
+        return c - 48 + 52
+    if c == '+'
+        return 62
+    if c == ','
+        return 63
+    -1
+
+// The bytes of a modified base64 run, or None for a character outside the
+// alphabet, a length no run can have, or bits left over that are not zero.
+fn b64_decode(s: Str) -> ?[Int]
+    let n = str.len(s)
+    if n % 4 == 1
+        return None
+    var out: [Int] = []
+    var acc = 0
+    var nbits = 0
+    for i in 0..n
+        let v = b64_value(str.byte_at_or(s, i, 0))
+        if v < 0
+            return None
+        acc = (acc << 6) | v
+        nbits = nbits + 6
+        if nbits >= 8
+            nbits = nbits - 8
+            list.push(out, (acc >> nbits) & 0xFF)
+            acc = acc & ((1 << nbits) - 1)
+    if acc != 0
+        return None
+    Some(out)
+
+// The code points of UTF-16 big-endian bytes, or None for an odd count or an
+// unpaired surrogate.
+fn utf16_decode(bs: [Int]) -> ?[Int]
+    if list.len(bs) % 2 != 0
+        return None
+    var units: [Int] = []
+    var i = 0
+    while i < list.len(bs)
+        list.push(units, (bs[i] << 8) | bs[i + 1])
+        i = i + 2
+    var out: [Int] = []
+    var k = 0
+    while k < list.len(units)
+        let u = units[k]
+        if u >= 0xD800 and u <= 0xDBFF
+            if k + 1 >= list.len(units)
+                return None
+            let lo = units[k + 1]
+            if lo < 0xDC00 or lo > 0xDFFF
+                return None
+            list.push(out, 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00))
+            k = k + 2
+        elif u >= 0xDC00 and u <= 0xDFFF
+            return None
+        else
+            list.push(out, u)
+            k = k + 1
+    Some(out)
+
+// A mailbox name read from modified UTF-7, as UTF-8, or None when it is not
+// valid: a byte outside printable ASCII, a shift that does not end, a run of
+// printable ASCII inside a shift, an empty shift (`&-` is the ampersand and
+// nothing else), or a run that is not valid base64 and UTF-16.
+//
+// ```novo
+// use imapmbox
+//
+// fn main() [io]
+//     println(imapmbox.utf7_decode("Entw&APw-rfe") ?? "none")   // Entwürfe
+// ```
+pub fn utf7_decode(wire: Str) -> ?Str
+    var out: [Str] = []
+    let n = str.len(wire)
+    var i = 0
+    while i < n
+        let c = str.byte_at_or(wire, i, 0)
+        if c == 0x26
+            match str.index_from(wire, "-", i + 1)
+                None    =>
+                    return None
+                Some(j) =>
+                    if j == i + 1
+                        list.push(out, "&")
+                    else
+                        match b64_decode(str.slice(wire, i + 1, j))
+                            None     =>
+                                return None
+                            Some(bs) =>
+                                match utf16_decode(bs)
+                                    None      =>
+                                        return None
+                                    Some(cps) =>
+                                        for cp in cps
+                                            if is_plain(cp)
+                                                return None
+                                            list.push(out, str.from_char(cp))
+                    i = j + 1
+        elif is_plain(c)
+            list.push(out, str.slice(wire, i, i + 1))
+            i = i + 1
+        else
+            return None
+    Some(str.join(out, ""))
+
+// A mailbox name as it goes on the wire: UTF-8 as it is when `utf8` is true,
+// else modified UTF-7.  None when the name is not valid UTF-8.
+pub fn encode(name: Str, utf8: Bool) -> ?Str
+    if utf8
+        match utf8_decode(name)
+            None    => None
+            Some(_) => Some(name)
+    else
+        utf7_encode(name)
+
+// A mailbox name read from the wire, as UTF-8.
+pub fn decode(wire: Str, utf8: Bool) -> ?Str
+    if utf8
+        match utf8_decode(wire)
+            None    => None
+            Some(_) => Some(wire)
+    else
+        utf7_decode(wire)
+
+// Whether a name is the INBOX, which is case-insensitive (section 5.1).
+pub fn is_inbox(name: Str) -> Bool
+    str.upper(name) == "INBOX"

@@ -1,0 +1,272 @@
+// imapbase_tests.nv — the lexical layer, sequence sets and mailbox names.
+//
+// THE VECTORS are from RFC 9051: the grammar of section 4 (atoms, quoted
+// strings, literals, parenthesised lists), section 9's `sequence-set`, and the
+// examples of RFC 3501 section 5.1.3 for modified UTF-7 ("~peter/mail/&U,BTFw-/
+// &ZeVnLIqe-").  The other mailbox names are worked out by hand: the UTF-16
+// big-endian bytes of each run, grouped in sixes for the modified base64.
+// "Entwürfe" has one non-ASCII character, ü, U+00FC: the bytes 00 FC, which
+// are the six-bit groups 000000 001111 11 (padded 00): A, P, w: `&APw-`.
+
+use std.test
+use imapmbox
+use imapseq
+use imapwire
+
+@test
+fn test_frames_are_cut_at_the_crlf_after_the_literals() [io]
+    test.case("one line, two lines, an incomplete line")
+    test.assert_eq(imapwire.frame_len("* 1 EXISTS\r\n"), 12)
+    test.assert_eq(imapwire.frame_len("* 1 EXISTS\r\n* 2 RECENT\r\n"), 12)
+    test.assert_eq(imapwire.frame_len("* 1 EXI"), -1)
+    test.assert_eq(imapwire.frame_len(""), -1)
+    test.case("a literal in the middle of the response (RFC 9051 section 4.3)")
+    let full = "* 1 FETCH (BODY[] {5}\r\nhello UID 7)\r\n"
+    test.assert_eq(imapwire.frame_len(full), str.len(full))
+    test.assert_eq(imapwire.frame_len(full + "A1 OK\r\n"), str.len(full))
+    test.case("the literal is not finished, or the line after it is not")
+    test.assert_eq(imapwire.frame_len("* 1 FETCH (BODY[] {5}\r\nhel"), -1)
+    test.assert_eq(imapwire.frame_len("* 1 FETCH (BODY[] {5}\r\nhello UID 7)"), -1)
+    test.case("a literal that holds CR LF does not end the response")
+    let crlf_in = "* 1 FETCH (BODY[] {4}\r\na\r\nb)\r\n"
+    test.assert_eq(imapwire.frame_len(crlf_in), str.len(crlf_in))
+    test.case("two literals in one response")
+    let two = "* 1 FETCH (BODY[1] {1}\r\nx BODY[2] {2}\r\nyz)\r\n"
+    test.assert_eq(imapwire.frame_len(two), str.len(two))
+    test.case("{n+} is read as {n}")
+    test.assert_eq(imapwire.literal_len("A1 APPEND x {310+}"), 310)
+    test.assert_eq(imapwire.literal_len("A1 APPEND x {310}"), 310)
+    test.assert_eq(imapwire.literal_len("A1 APPEND x {}"), -1)
+    test.assert_eq(imapwire.literal_len("A1 APPEND x {a}"), -1)
+    test.assert_eq(imapwire.literal_len("A1 APPEND x"), -1)
+    test.assert_eq(imapwire.literal_len("}"), -1)
+    test.assert_eq(imapwire.literal_len("x}"), -1)
+    test.assert_eq(imapwire.literal_len("x +}"), -1)
+
+fn must_read(text: Str) -> imapwire.ImapVal
+    var c = imapwire.cursor(text)
+    imapwire.read_value(var c)
+
+fn faults(text: Str) -> Bool
+    var c = imapwire.cursor(text)
+    let _ = imapwire.read_value(var c)
+    c.fault
+
+@test
+fn test_values_of_the_grammar() [io]
+    test.case("an atom, a flag, a number and NIL")
+    test.assert_eq(imapwire.text_of(must_read("INBOX")), "INBOX")
+    test.assert_eq(imapwire.text_of(must_read("\\Seen")), "\\Seen")
+    test.assert_eq(imapwire.text_of(must_read("\\*")), "\\*")
+    test.assert_eq(imapwire.num_of(must_read("4392")), 4392)
+    test.assert(imapwire.is_nil(must_read("NIL")))
+    test.assert(imapwire.is_nil(must_read("nil")))
+    test.assert_eq(imapwire.text_of(must_read("4392")), "4392")
+    test.assert_eq(imapwire.num_of(must_read("INBOX")), -1)
+    test.assert_eq(imapwire.text_of(must_read("NIL")), "")
+    test.case("a number of more than 18 digits is an atom")
+    test.assert_eq(imapwire.num_of(must_read("1234567890123456789012")), -1)
+    test.case("quoted strings, with escapes")
+    test.assert_eq(imapwire.text_of(must_read("\"a b\"")), "a b")
+    test.assert_eq(imapwire.text_of(must_read("\"a \\\"q\\\" \\\\\"")), "a \"q\" \\")
+    test.assert_eq(imapwire.text_of(must_read("\"\"")), "")
+    test.case("a literal, with the CR LF in it kept")
+    test.assert_eq(imapwire.text_of(must_read("{5}\r\nhello")), "hello")
+    test.assert_eq(imapwire.text_of(must_read("{4+}\r\na\r\nb")), "a\r\nb")
+    test.assert_eq(imapwire.text_of(must_read("{0}\r\n")), "")
+    test.case("a list of values, and nested lists")
+    let l = must_read("(\\Seen \"a b\" 42 NIL (x y))")
+    test.assert(imapwire.is_list(l))
+    let items = imapwire.items_of(l)
+    test.assert_eq(list.len(items), 5)
+    test.assert_eq(imapwire.num_of(items[2]), 42)
+    test.assert(imapwire.is_nil(items[3]))
+    test.assert_eq(list.len(imapwire.items_of(items[4])), 2)
+    test.assert_eq(list.len(imapwire.items_of(must_read("()"))), 0)
+    test.assert(not imapwire.is_list(must_read("x")))
+    test.assert_eq(list.len(imapwire.items_of(must_read("x"))), 0)
+    test.case("an item name with a section in brackets stays one atom")
+    test.assert_eq(imapwire.text_of(must_read("BODY[HEADER.FIELDS (FROM TO)]<0> x")),
+                   "BODY[HEADER.FIELDS (FROM TO)]<0>")
+    test.assert_eq(imapwire.text_of(must_read("BODY[]")), "BODY[]")
+    test.assert_eq(imapwire.text_of(must_read("BODY[1.2.MIME] x")), "BODY[1.2.MIME]")
+    test.assert_eq(imapwire.text_of(must_read("BODY[HEADER.FIELDS (\"X]Y\")] x")),
+        "BODY[HEADER.FIELDS (\"X]Y\")]")
+    test.case("the cursor moves past what it read")
+    var c = imapwire.cursor("a b")
+    let _ = imapwire.read_value(var c)
+    test.assert_eq(c.pos, 1)
+    test.assert(imapwire.skip_space(var c))
+    test.assert(not imapwire.skip_space(var c))
+    test.assert_eq(imapwire.peek(var c), 'b')
+    let _ = imapwire.read_value(var c)
+    test.assert(imapwire.at_end(var c))
+    test.assert_eq(imapwire.peek(var c), -1)
+
+@test
+fn test_faults_in_the_grammar() [io]
+    test.assert(faults("(a b"))
+    test.assert(faults("(a  b)"))
+    test.assert(faults("(a(b))"))
+    test.assert(faults("\"abc"))
+    test.assert(faults("\"a\\xb\""))
+    test.assert(faults("\"a\r\nb\""))
+    test.assert(faults("{5}\r\nhel"))
+    test.assert(faults("{x}\r\nabc"))
+    test.assert(faults("{3}abc"))
+    test.assert(faults("{3"))
+    test.assert(faults(")"))
+    test.assert(faults(""))
+    test.assert(faults("BODY[HEADER"))
+    test.assert(faults("(BODY[x"))
+    test.case("a quote left open inside brackets")
+    test.assert(faults("BODY[\"abc"))
+    test.assert(not faults("(a b)"))
+    test.case("a fault in a list reaches the list")
+    test.assert(faults("(a \"b)"))
+
+@test
+fn test_atoms_quoting_and_literals_for_a_client() [io]
+    test.assert(imapwire.is_atom("INBOX"))
+    test.assert(imapwire.is_atom("A.B-c"))
+    test.assert(not imapwire.is_atom(""))
+    test.assert(not imapwire.is_atom("a b"))
+    test.assert(not imapwire.is_atom("\\Seen"))
+    test.assert(not imapwire.is_atom("a*"))
+    test.assert(not imapwire.is_atom("a%"))
+    test.assert(not imapwire.is_atom("a\"b"))
+    test.assert(not imapwire.is_atom("(x)"))
+    test.assert(not imapwire.is_atom("a]"))
+    test.assert(not imapwire.is_atom("café"))
+    test.assert_eq(imapwire.quote("plain"), "\"plain\"")
+    test.assert_eq(imapwire.quote("a \"b\" \\c"), "\"a \\\"b\\\" \\\\c\"")
+    test.assert(imapwire.quotable("hello world", false))
+    test.assert(not imapwire.quotable("a\r\nb", false))
+    test.assert(not imapwire.quotable("a\nb", false))
+    test.assert(not imapwire.quotable("a\u{0000}b", false))
+    test.assert(not imapwire.quotable("café", false))
+    test.assert(imapwire.quotable("café", true))
+    test.assert(imapwire.atom_byte('a'))
+    test.assert(not imapwire.atom_byte(' '))
+    test.assert(not imapwire.atom_byte(200))
+
+@test
+fn test_sequence_sets() [io]
+    test.case("the members of the grammar of RFC 9051 section 9")
+    match imapseq.parse("1:3,5,7:*")
+        Some(set) =>
+            test.assert_eq(list.len(set), 3)
+            test.assert_eq(set[0].lo, 1)
+            test.assert_eq(set[0].hi, 3)
+            test.assert_eq(set[1].lo, 5)
+            test.assert_eq(set[2].hi, imapseq.SEQ_STAR)
+            test.assert_eq(imapseq.text(set), "1:3,5,7:*")
+        None      => test.fail("set")
+    test.assert_eq(imapseq.text(imapseq.parse("*") ?? []), "*")
+    test.assert_eq(imapseq.text(imapseq.parse("4:2") ?? []), "4:2")
+    test.case("refused forms")
+    test.assert(imapseq.parse("") == None)
+    test.assert(imapseq.parse("1,,2") == None)
+    test.assert(imapseq.parse("0") == None)
+    test.assert(imapseq.parse("-1") == None)
+    test.assert(imapseq.parse("+1") == None)
+    test.assert(imapseq.parse("1:2:3") == None)
+    test.assert(imapseq.parse("a") == None)
+    test.assert(imapseq.parse("1:a") == None)
+    test.assert(imapseq.parse("1:") == None)
+    test.assert(imapseq.parse("12345678901") == None)
+    test.case("membership and expansion with the star as the largest")
+    let set = imapseq.parse("2,4:6,9:*") ?? []
+    test.assert(imapseq.contains(set, 2, 10))
+    test.assert(imapseq.contains(set, 5, 10))
+    test.assert(not imapseq.contains(set, 7, 10))
+    test.assert(imapseq.contains(set, 10, 10))
+    test.assert(not imapseq.contains(set, 3, 10))
+    test.assert_eq(imapseq.expand(set, 10), [2, 4, 5, 6, 9, 10])
+    test.assert_eq(imapseq.count(set, 10), 6)
+    test.case("a range written backwards is the same range")
+    test.assert(imapseq.contains(imapseq.parse("6:4") ?? [], 5, 9))
+    test.assert_eq(imapseq.expand(imapseq.parse("3:1") ?? [], 9), [1, 2, 3])
+    test.case("a number above the largest is dropped; a star range written backwards")
+    test.assert_eq(imapseq.expand(imapseq.parse("8:12") ?? [], 9), [8, 9])
+    test.assert_eq(imapseq.expand(imapseq.parse("*:7") ?? [], 9), [7, 8, 9])
+    test.case("built sets")
+    test.assert_eq(imapseq.text(imapseq.single(5)), "5")
+    test.assert_eq(imapseq.text(imapseq.range(1, 4)), "1:4")
+    test.assert_eq(imapseq.text(imapseq.range(1, imapseq.SEQ_STAR)), "1:*")
+    test.assert_eq(imapseq.text(imapseq.from_numbers([1, 2, 3, 7, 9, 10])), "1:3,7,9:10")
+    test.assert_eq(imapseq.text(imapseq.from_numbers([])), "")
+    test.assert_eq(imapseq.text(imapseq.from_numbers([4])), "4")
+
+@test
+fn test_modified_utf7_names() [io]
+    test.case("the example of RFC 3501 section 5.1.3")
+    test.assert_eq(imapmbox.utf7_encode("~peter/mail/台北/日本語") ?? "none",
+                   "~peter/mail/&U,BTFw-/&ZeVnLIqe-")
+    test.assert_eq(imapmbox.utf7_decode("~peter/mail/&U,BTFw-/&ZeVnLIqe-") ?? "none",
+                   "~peter/mail/台北/日本語")
+    test.case("a Latin-1 letter, the ampersand, a character outside the plane 0, a mixed name")
+    test.assert_eq(imapmbox.utf7_encode("Entwürfe") ?? "none", "Entw&APw-rfe")
+    test.assert_eq(imapmbox.utf7_decode("Entw&APw-rfe") ?? "none", "Entwürfe")
+    test.assert_eq(imapmbox.utf7_encode("a&b") ?? "none", "a&-b")
+    test.assert_eq(imapmbox.utf7_decode("a&-b") ?? "none", "a&b")
+    test.assert_eq(imapmbox.utf7_encode("\u{1F600}") ?? "none", "&2D3eAA-")
+    test.assert_eq(imapmbox.utf7_decode("&2D3eAA-") ?? "none", "\u{1F600}")
+    test.assert_eq(imapmbox.utf7_encode("é\u{1F600}x") ?? "none", "&AOnYPd4A-x")
+    test.assert_eq(imapmbox.utf7_decode("&AOnYPd4A-x") ?? "none", "é\u{1F600}x")
+    test.assert_eq(imapmbox.utf7_encode("~/ñ") ?? "none", "~/&APE-")
+    test.assert_eq(imapmbox.utf7_encode("INBOX") ?? "none", "INBOX")
+    test.assert_eq(imapmbox.utf7_encode("") ?? "none", "")
+    test.case("a name that is not valid UTF-8 is refused on the way out")
+    test.assert(imapmbox.utf7_encode("a\xffb") == None)
+    test.case("faults reading modified UTF-7")
+    test.assert(imapmbox.utf7_decode("café") == None)
+    test.assert(imapmbox.utf7_decode("&AOk") == None)
+    test.assert(imapmbox.utf7_decode("&AGE-") == None)
+    test.assert(imapmbox.utf7_decode("&A!k-") == None)
+    test.assert(imapmbox.utf7_decode("&AA-") == None)
+    test.assert(imapmbox.utf7_decode("&AOl-") == None)
+    test.assert(imapmbox.utf7_decode("&2D0-") == None)
+    test.assert(imapmbox.utf7_decode("&2D3-") == None)
+    test.assert(imapmbox.utf7_decode("&3gA-") == None)
+    test.assert(imapmbox.utf7_decode("&2D3eAA") == None)
+    test.assert(imapmbox.utf7_decode("&2D0AaA-") == None)
+    test.assert(imapmbox.utf7_decode("&A-") == None)
+
+@test
+fn test_utf8_is_checked_before_it_is_trusted() [io]
+    test.assert_eq(list.len(imapmbox.utf8_decode("aé日\u{1F600}") ?? []), 4)
+    test.assert(imapmbox.utf8_decode("\xc3") == None)
+    test.assert(imapmbox.utf8_decode("\xe6\x97") == None)
+    test.assert(imapmbox.utf8_decode("\xf0\x9f\x98") == None)
+    test.assert(imapmbox.utf8_decode("\xc0\x80") == None)
+    test.assert(imapmbox.utf8_decode("\xe0\x80\x80") == None)
+    test.assert(imapmbox.utf8_decode("\xed\xa0\x80") == None)
+    test.assert(imapmbox.utf8_decode("\xf4\x90\x80\x80") == None)
+    test.assert(imapmbox.utf8_decode("\xf8\x88\x80\x80\x80") == None)
+    test.assert(imapmbox.utf8_decode("\x80") == None)
+    test.assert(imapmbox.utf8_decode("\xc3\x28") == None)
+    test.assert(imapmbox.utf8_decode("\xff") == None)
+
+@test
+fn test_names_on_the_wire_in_either_form() [io]
+    test.assert_eq(imapmbox.encode("Entwürfe", false) ?? "none", "Entw&APw-rfe")
+    test.assert_eq(imapmbox.encode("Entwürfe", true) ?? "none", "Entwürfe")
+    test.assert(imapmbox.encode("a\xffb", true) == None)
+    test.assert(imapmbox.encode("a\xffb", false) == None)
+    test.assert_eq(imapmbox.decode("Entw&APw-rfe", false) ?? "none", "Entwürfe")
+    test.assert_eq(imapmbox.decode("Entwürfe", true) ?? "none", "Entwürfe")
+    test.assert(imapmbox.decode("a\xffb", true) == None)
+    test.assert(imapmbox.decode("café", false) == None)
+    test.assert(imapmbox.is_inbox("inbox"))
+    test.assert(imapmbox.is_inbox("INBOX"))
+    test.assert(not imapmbox.is_inbox("INBOX/sub"))
+
+@test
+fn test_the_rest_of_the_modified_alphabet_and_brackets() [io]
+    test.case("a character whose UTF-16 bytes need the plus of the alphabet: U+F800 is F8 00")
+    test.assert_eq(imapmbox.utf7_encode("\u{f800}") ?? "none", "&+AA-")
+    test.assert_eq(imapmbox.utf7_decode("&+AA-") ?? "none", "\u{f800}")
+    test.case("an escaped quote inside the brackets of an item name")
+    test.assert_eq(imapwire.text_of(must_read("BODY[HEADER.FIELDS (\"a\\\"b\")] x")),
+                   "BODY[HEADER.FIELDS (\"a\\\"b\")]")

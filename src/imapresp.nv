@@ -1,0 +1,820 @@
+// imapresp.nv — the responses of RFC 9051 section 7 and the grammar of section
+// 9 that gives them meaning: tagged and untagged responses, continuation
+// requests, response codes, and typed readers for CAPABILITY, LIST (and its
+// extended form of RFC 5258), STATUS, FLAGS, SEARCH, ESEARCH (RFC 4731),
+// NAMESPACE (RFC 2342), ENABLED, FETCH with its ENVELOPE and BODYSTRUCTURE,
+// and the codes that carry numbers (UIDVALIDITY, UIDNEXT, APPENDUID, COPYUID).
+//
+// THE THREE KINDS.  A line that starts `+` is a continuation request: the
+// server says go ahead with the literal, or, in an authentication exchange,
+// carries a challenge.  A line that starts `*` is untagged: server data
+// (`* 3 EXISTS`, `* LIST ...`) or a status (`* OK`, `* BYE`, `* PREAUTH`).  A
+// line that starts with a tag says how the command with that tag ended: `OK`,
+// `NO` or `BAD`.  `parse_response` reads one of them and keeps the values
+// after the response's name as a tree, so a response this package does not
+// type is still readable by the caller.
+//
+// A READER IS AN OPTION, NOT AN ERROR.  `list_info`, `fetch_info` and the
+// others answer None for a response that is not the kind they read or that
+// does not follow its grammar; a client reads what it understands.
+
+use imapmbox
+use imapseq
+use imapwire
+
+// A continuation request.
+pub const IMAP_CONT = 3
+// An untagged response.
+pub const IMAP_UNTAGGED = 1
+// A tagged response: the end of a command.
+pub const IMAP_TAGGED = 2
+
+// A data response: no status.
+pub const IMAP_ST_NONE = 0
+// `OK`.
+pub const IMAP_ST_OK = 1
+// `NO`.
+pub const IMAP_ST_NO = 2
+// `BAD`.
+pub const IMAP_ST_BAD = 3
+// `BYE`.
+pub const IMAP_ST_BYE = 4
+// `PREAUTH`.
+pub const IMAP_ST_PREAUTH = 5
+
+// A response code, `[NAME args]` in the text of a status.
+pub struct ImapCode
+    // The name in upper case: `UIDVALIDITY`, `PERMANENTFLAGS`, `ALERT`.
+    name: Str
+    // The values after the name, as a tree.
+    args: [ImapVal]
+    // The text after the name, as written.
+    text: Str
+
+// One response.
+pub struct ImapResponse
+    // `IMAP_CONT`, `IMAP_UNTAGGED` or `IMAP_TAGGED`.
+    kind: Int
+    // The tag of a tagged response, or "".
+    tag: Str
+    // `IMAP_ST_OK` and the others, or `IMAP_ST_NONE` for data.
+    status: Int
+    // Whether the text has a response code.
+    has_code: Bool
+    // The response code, with the name "" when there is none.
+    code: ImapCode
+    // The human-readable text of a status or a continuation.
+    text: Str
+    // The name of untagged data in upper case (`EXISTS`, `FETCH`, `LIST`), the
+    // status word for a status, or "".
+    name: Str
+    // The number before the name (`* 3 EXISTS`), or -1.
+    num: Int
+    // The values after the name, as a tree.
+    vals: [ImapVal]
+
+// An empty code.
+fn no_code() -> ImapCode
+    ImapCode { name: "", args: [], text: "" }
+
+// The status word in a status response, or `IMAP_ST_NONE`.
+fn status_of(word: Str) -> Int
+    let w = str.upper(word)
+    if w == "OK"
+        return IMAP_ST_OK
+    if w == "NO"
+        return IMAP_ST_NO
+    if w == "BAD"
+        return IMAP_ST_BAD
+    if w == "BYE"
+        return IMAP_ST_BYE
+    if w == "PREAUTH"
+        return IMAP_ST_PREAUTH
+    IMAP_ST_NONE
+
+// The values in a text, separated by single spaces; empty when the text has a
+// fault.
+fn values_of(text: Str) -> [ImapVal]
+    var c = imapwire.cursor(text)
+    var out: [ImapVal] = []
+    for _i in 0..str.len(text) + 1
+        if imapwire.at_end(var c)
+            return out
+        if list.len(out) > 0 and not imapwire.skip_space(var c)
+            return []
+        list.push(out, imapwire.read_value(var c))
+        if c.fault
+            return []
+    // cov: skip — the loop returns at the end of the text, so this line is never reached
+    out
+
+// The text of a status response after its status word: an optional
+// `[code]` and then the text.  The answer is the response with those set.
+fn status_text(kind: Int, tag: Str, status: Int, name: Str, rest: Str) -> ImapResponse
+    var code = no_code()
+    var has_code = false
+    var text = rest
+    if str.starts_with(rest, "[")
+        match str.index(rest, "]")
+            None    =>
+                text = rest
+            Some(e) =>
+                let inner = str.slice(rest, 1, e)
+                var cname = inner
+                var ctext = ""
+                if let Some(sp) = str.index(inner, " ")
+                    cname = str.slice(inner, 0, sp)
+                    ctext = str.slice(inner, sp + 1, str.len(inner))
+                code = ImapCode { name: str.upper(cname), args: values_of(ctext), text: ctext }
+                has_code = true
+                text = rest
+                if str.slice(rest, e + 1, e + 2) == " "
+                    text = str.slice(rest, e + 2, str.len(rest))
+                else
+                    text = str.slice(rest, e + 1, str.len(rest))
+    ImapResponse { kind: kind, tag: tag, status: status, has_code: has_code, code: code, text: text,
+                   name: name, num: -1, vals: [] }
+
+// Read one response: the text of a whole response as `frame_len` cuts it, with
+// or without the closing CR LF.
+//
+// Answers the response, or a sentence naming the fault.
+//
+// ```novo
+// use imapresp
+//
+// fn main() [io]
+//     match imapresp.parse_response("* 23 EXISTS\r\n")
+//         Ok(r) => println("${r.kind} ${r.name} ${r.num}")   // 1 EXISTS 23
+//         Err(m) => println(m)
+// ```
+pub fn parse_response(text: Str) -> Result<ImapResponse, Str>
+    var line = text
+    if str.ends_with(line, "\r\n")
+        line = str.slice(line, 0, str.len(line) - 2)
+    if line == ""
+        return Err("an empty response")
+    if str.starts_with(line, "+")
+        var rest = str.slice(line, 1, str.len(line))
+        if str.starts_with(rest, " ")
+            rest = str.slice(rest, 1, str.len(rest))
+        return Ok(ImapResponse { kind: IMAP_CONT, tag: "", status: IMAP_ST_NONE, has_code: false,
+                                 code: no_code(), text: rest, name: "", num: -1, vals: [] })
+    if str.starts_with(line, "* ")
+        return parse_untagged(str.slice(line, 2, str.len(line)))
+    match str.index(line, " ")
+        None     => Err("a tagged response needs a status")
+        Some(sp) =>
+            let tag = str.slice(line, 0, sp)
+            let after = str.slice(line, sp + 1, str.len(line))
+            var word = after
+            var rest = ""
+            if let Some(sp2) = str.index(after, " ")
+                word = str.slice(after, 0, sp2)
+                rest = str.slice(after, sp2 + 1, str.len(after))
+            let st = status_of(word)
+            if st != IMAP_ST_OK and st != IMAP_ST_NO and st != IMAP_ST_BAD
+                return Err("a tagged response ends OK, NO or BAD")
+            Ok(status_text(IMAP_TAGGED, tag, st, str.upper(word), rest))
+
+// An untagged response without its `* `.
+fn parse_untagged(body: Str) -> Result<ImapResponse, Str>
+    var word = body
+    var rest = ""
+    if let Some(sp) = str.index(body, " ")
+        word = str.slice(body, 0, sp)
+        rest = str.slice(body, sp + 1, str.len(body))
+    let st = status_of(word)
+    if st != IMAP_ST_NONE
+        return Ok(status_text(IMAP_UNTAGGED, "", st, str.upper(word), rest))
+    var num = -1
+    var name = str.upper(word)
+    var vals_text = rest
+    if let Some(n) = str.to_int(word)
+        if rest == ""
+            return Err("a number needs a name after it")
+        num = n
+        name = str.upper(rest)
+        vals_text = ""
+        if let Some(sp) = str.index(rest, " ")
+            name = str.upper(str.slice(rest, 0, sp))
+            vals_text = str.slice(rest, sp + 1, str.len(rest))
+    var vals: [ImapVal] = []
+    if vals_text != ""
+        vals = values_of(vals_text)
+        if list.len(vals) == 0
+            return Err("the values of ${name} do not follow the grammar")
+    Ok(ImapResponse { kind: IMAP_UNTAGGED, tag: "", status: IMAP_ST_NONE, has_code: false,
+                      code: no_code(), text: "", name: name, num: num, vals: vals })
+
+// Whether a response is the untagged data called `name`.
+pub fn is_data(r: ImapResponse, name: Str) -> Bool
+    r.kind == IMAP_UNTAGGED and r.status == IMAP_ST_NONE and r.name == name
+
+// The atoms of a value list as upper-case strings.
+fn atoms_upper(vals: [ImapVal]) -> [Str]
+    var out: [Str] = []
+    for v in vals
+        list.push(out, str.upper(imapwire.text_of(v)))
+    out
+
+// The capabilities a response announces: the atoms of an untagged
+// `CAPABILITY` or the arguments of a `[CAPABILITY ...]` code, upper-cased.
+// Empty for any other response.
+//
+// ```novo
+// use imapresp
+//
+// fn main() [io]
+//     match imapresp.parse_response("* CAPABILITY IMAP4rev2 STARTTLS AUTH=PLAIN\r\n")
+//         Ok(r) => println("${imapresp.capabilities(r)[2]}")   // AUTH=PLAIN
+//         Err(m) => println(m)
+// ```
+pub fn capabilities(r: ImapResponse) -> [Str]
+    if is_data(r, "CAPABILITY")
+        return atoms_upper(r.vals)
+    if r.has_code and r.code.name == "CAPABILITY"
+        return atoms_upper(r.code.args)
+    []
+
+// Whether a capability list has a name, without regard to case.
+pub fn has_capability(caps: [Str], name: Str) -> Bool
+    let want = str.upper(name)
+    for c in caps
+        if c == want
+            return true
+    false
+
+// The atoms of `ENABLED` data, upper-cased.
+pub fn enabled(r: ImapResponse) -> [Str]
+    if is_data(r, "ENABLED")
+        return atoms_upper(r.vals)
+    []
+
+// The flags of `FLAGS` data or of a `[PERMANENTFLAGS (...)]` code, as written.
+pub fn flags_of(r: ImapResponse) -> [Str]
+    var vals: [ImapVal] = []
+    if is_data(r, "FLAGS") and list.len(r.vals) == 1
+        vals = imapwire.items_of(r.vals[0])
+    elif r.has_code and r.code.name == "PERMANENTFLAGS" and list.len(r.code.args) == 1
+        vals = imapwire.items_of(r.code.args[0])
+    var out: [Str] = []
+    for v in vals
+        list.push(out, imapwire.text_of(v))
+    out
+
+// The number a response code carries (`[UIDVALIDITY 3857529045]`), or -1 when
+// the response has not that code.
+pub fn code_num(r: ImapResponse, name: Str) -> Int
+    if r.has_code and r.code.name == name and list.len(r.code.args) >= 1
+        return imapwire.num_of(r.code.args[0])
+    -1
+
+// The result of `APPENDUID` and `COPYUID` codes: the UID validity, the UIDs in
+// the source mailbox (empty for an APPEND) and those given in the
+// destination.
+pub struct ImapUidResult
+    // The UIDVALIDITY of the destination.
+    uidvalidity: Int
+    // The UIDs of the messages in the source mailbox; empty after APPEND.
+    source: [imapseq.ImapRange]
+    // The UIDs the messages were given.
+    dest: [imapseq.ImapRange]
+
+// The `[APPENDUID validity uid]` or `[COPYUID validity source dest]` code of a
+// response, or None.
+pub fn uid_result(r: ImapResponse) -> ?ImapUidResult
+    if not r.has_code
+        return None
+    let a = r.code.args
+    if r.code.name == "APPENDUID" and list.len(a) == 2
+        if let Some(d) = imapseq.parse(imapwire.text_of(a[1]))
+            return Some(ImapUidResult { uidvalidity: imapwire.num_of(a[0]), source: [], dest: d })
+        return None
+    if r.code.name == "COPYUID" and list.len(a) == 3
+        if let Some(s) = imapseq.parse(imapwire.text_of(a[1]))
+            if let Some(d) = imapseq.parse(imapwire.text_of(a[2]))
+                return Some(ImapUidResult { uidvalidity: imapwire.num_of(a[0]), source: s, dest: d })
+    None
+
+// One `LIST` (or `LSUB`) entry.
+pub struct ImapList
+    // The name attributes as written: `\HasNoChildren`, `\Noselect`.
+    attrs: [Str]
+    // The hierarchy delimiter, or "" for NIL.
+    delim: Str
+    // The mailbox name, decoded to UTF-8.
+    name: Str
+    // The mailbox name as it came on the wire.
+    wire_name: Str
+    // The extended data after the name, as a tree (RFC 5258): `CHILDINFO` and
+    // the like.
+    extended: [ImapVal]
+
+// Whether a list entry has the attribute, without regard to case.
+pub fn has_attr(l: ImapList, attr: Str) -> Bool
+    let want = str.lower(attr)
+    for a in l.attrs
+        if str.lower(a) == want
+            return true
+    false
+
+// A `LIST` or `LSUB` response read into its parts.  `utf8` says whether the
+// session has enabled UTF-8 and so whether the name is UTF-8 or modified
+// UTF-7.  None for another response, or for a name that is not valid in the
+// form `utf8` names.
+//
+// ```novo
+// use imapresp
+//
+// fn main() [io]
+//     match imapresp.parse_response("* LIST (\\HasNoChildren) \"/\" \"Entw&APw-rfe\"\r\n")
+//         Ok(r) =>
+//             match imapresp.list_info(r, false)
+//                 Some(l) => println("${l.name} ${l.delim}")   // Entwürfe /
+//                 None => println("none")
+//         Err(m) => println(m)
+// ```
+pub fn list_info(r: ImapResponse, utf8: Bool) -> ?ImapList
+    if not (is_data(r, "LIST") or is_data(r, "LSUB")) or list.len(r.vals) < 3
+        return None
+    if not imapwire.is_list(r.vals[0])
+        return None
+    var attrs: [Str] = []
+    for a in imapwire.items_of(r.vals[0])
+        list.push(attrs, imapwire.text_of(a))
+    let wire = imapwire.text_of(r.vals[2])
+    match imapmbox.decode(wire, utf8)
+        None       => None
+        Some(name) =>
+            var ext: [ImapVal] = []
+            for k in 3..list.len(r.vals)
+                list.push(ext, r.vals[k])
+            Some(ImapList { attrs: attrs, delim: imapwire.text_of(r.vals[1]), name: name, wire_name: wire,
+                            extended: ext })
+
+// A `STATUS` response.
+pub struct ImapStatus
+    // The mailbox, decoded to UTF-8.
+    mailbox: Str
+    // MESSAGES, or -1 when not asked for.
+    messages: Int
+    // RECENT.
+    recent: Int
+    // UIDNEXT.
+    uidnext: Int
+    // UIDVALIDITY.
+    uidvalidity: Int
+    // UNSEEN.
+    unseen: Int
+    // SIZE.
+    size: Int
+    // HIGHESTMODSEQ (RFC 7162).
+    highestmodseq: Int
+    // DELETED.
+    deleted: Int
+
+// A `STATUS` response read into its parts, or None.
+pub fn status_info(r: ImapResponse, utf8: Bool) -> ?ImapStatus
+    if not is_data(r, "STATUS") or list.len(r.vals) != 2 or not imapwire.is_list(r.vals[1])
+        return None
+    match imapmbox.decode(imapwire.text_of(r.vals[0]), utf8)
+        None       => None
+        Some(name) =>
+            var st = ImapStatus { mailbox: name, messages: -1, recent: -1, uidnext: -1,
+                                  uidvalidity: -1, unseen: -1, size: -1, highestmodseq: -1,
+                                  deleted: -1 }
+            let items = imapwire.items_of(r.vals[1])
+            if list.len(items) % 2 != 0
+                return None
+            var k = 0
+            var messages = -1
+            var recent = -1
+            var uidnext = -1
+            var uidvalidity = -1
+            var unseen = -1
+            var size = -1
+            var modseq = -1
+            var deleted = -1
+            while k < list.len(items)
+                let key = str.upper(imapwire.text_of(items[k]))
+                let n = imapwire.num_of(items[k + 1])
+                if key == "MESSAGES"
+                    messages = n
+                elif key == "RECENT"
+                    recent = n
+                elif key == "UIDNEXT"
+                    uidnext = n
+                elif key == "UIDVALIDITY"
+                    uidvalidity = n
+                elif key == "UNSEEN"
+                    unseen = n
+                elif key == "SIZE"
+                    size = n
+                elif key == "HIGHESTMODSEQ"
+                    modseq = n
+                elif key == "DELETED"
+                    deleted = n
+                k = k + 2
+            st = ImapStatus { mailbox: name, messages: messages, recent: recent, uidnext: uidnext,
+                              uidvalidity: uidvalidity, unseen: unseen, size: size,
+                              highestmodseq: modseq, deleted: deleted }
+            Some(st)
+
+// The numbers of `SEARCH` data, in order.
+pub fn search_numbers(r: ImapResponse) -> [Int]
+    var out: [Int] = []
+    if is_data(r, "SEARCH")
+        for v in r.vals
+            let n = imapwire.num_of(v)
+            if n >= 0
+                list.push(out, n)
+    out
+
+// An `ESEARCH` response (RFC 4731).
+pub struct ImapEsearch
+    // The tag of the SEARCH command it answers, or "".
+    tag: Str
+    // Whether the numbers are UIDs.
+    uid: Bool
+    // MIN, or -1.
+    min: Int
+    // MAX, or -1.
+    max: Int
+    // COUNT, or -1.
+    count: Int
+    // ALL as a set, or empty.
+    all: [imapseq.ImapRange]
+
+// An `ESEARCH` response read into its parts, or None.
+pub fn esearch_info(r: ImapResponse) -> ?ImapEsearch
+    if not is_data(r, "ESEARCH")
+        return None
+    var tag = ""
+    var uid = false
+    var min = -1
+    var max = -1
+    var count = -1
+    var all: [imapseq.ImapRange] = []
+    var k = 0
+    if list.len(r.vals) > 0 and imapwire.is_list(r.vals[0])
+        let c = imapwire.items_of(r.vals[0])
+        if list.len(c) >= 2
+            tag = imapwire.text_of(c[1])
+        k = 1
+    while k < list.len(r.vals)
+        let key = str.upper(imapwire.text_of(r.vals[k]))
+        if key == "UID"
+            uid = true
+            k = k + 1
+        elif k + 1 < list.len(r.vals)
+            if key == "MIN"
+                min = imapwire.num_of(r.vals[k + 1])
+            elif key == "MAX"
+                max = imapwire.num_of(r.vals[k + 1])
+            elif key == "COUNT"
+                count = imapwire.num_of(r.vals[k + 1])
+            elif key == "ALL"
+                if let Some(s) = imapseq.parse(imapwire.text_of(r.vals[k + 1]))
+                    all = s[:]
+            k = k + 2
+        else
+            k = k + 1
+    Some(ImapEsearch { tag: tag, uid: uid, min: min, max: max, count: count, all: all })
+
+// A namespace entry: a prefix and its hierarchy delimiter.
+pub struct ImapNs
+    // The prefix, such as "" or "#shared/".
+    prefix: Str
+    // The delimiter, or "".
+    delim: Str
+
+// The three namespaces of a `NAMESPACE` response (RFC 2342).
+pub struct ImapNamespaces
+    // The personal namespaces.
+    personal: [ImapNs]
+    // The other users' namespaces.
+    other: [ImapNs]
+    // The shared namespaces.
+    shared: [ImapNs]
+
+// The entries of one namespace value: NIL or a list of `(prefix delim)`.
+fn ns_list(v: ImapVal) -> [ImapNs]
+    var out: [ImapNs] = []
+    for e in imapwire.items_of(v)
+        let f = imapwire.items_of(e)
+        if list.len(f) >= 2
+            list.push(out, ImapNs { prefix: imapwire.text_of(f[0]), delim: imapwire.text_of(f[1]) })
+    out
+
+// A `NAMESPACE` response read into its three parts, or None.
+pub fn namespaces(r: ImapResponse) -> ?ImapNamespaces
+    if not is_data(r, "NAMESPACE") or list.len(r.vals) != 3
+        return None
+    Some(ImapNamespaces { personal: ns_list(r.vals[0]), other: ns_list(r.vals[1]),
+                          shared: ns_list(r.vals[2]) })
+
+// An address of an ENVELOPE: `(name adl mailbox host)`.
+pub struct ImapAddress
+    // The display name, or "".
+    name: Str
+    // The source route, or "".
+    adl: Str
+    // The local part, or the group name when the host is empty.
+    mailbox: Str
+    // The domain, or "" for a group start or end.
+    host: Str
+
+// An ENVELOPE.
+pub struct ImapEnvelope
+    // The Date header, as written, or "".
+    date: Str
+    // The Subject header, or "".
+    subject: Str
+    // From.
+    from: [ImapAddress]
+    // Sender.
+    sender: [ImapAddress]
+    // Reply-To.
+    reply_to: [ImapAddress]
+    // To.
+    to: [ImapAddress]
+    // Cc.
+    cc: [ImapAddress]
+    // Bcc.
+    bcc: [ImapAddress]
+    // In-Reply-To, as written, or "".
+    in_reply_to: Str
+    // Message-ID, as written, or "".
+    message_id: Str
+
+// The addresses of an envelope field: NIL or a list of `(name adl mailbox
+// host)`.
+fn addresses(v: ImapVal) -> [ImapAddress]
+    var out: [ImapAddress] = []
+    for e in imapwire.items_of(v)
+        let f = imapwire.items_of(e)
+        if list.len(f) == 4
+            list.push(out, ImapAddress { name: imapwire.text_of(f[0]), adl: imapwire.text_of(f[1]), mailbox: imapwire.text_of(f[2]),
+                                   host: imapwire.text_of(f[3]) })
+    out
+
+// An ENVELOPE value read into its parts, or None when it is not a list of ten.
+pub fn envelope_of(v: ImapVal) -> ?ImapEnvelope
+    let f = imapwire.items_of(v)
+    if list.len(f) != 10
+        return None
+    Some(ImapEnvelope { date: imapwire.text_of(f[0]), subject: imapwire.text_of(f[1]), from: addresses(f[2]),
+                        sender: addresses(f[3]), reply_to: addresses(f[4]), to: addresses(f[5]),
+                        cc: addresses(f[6]), bcc: addresses(f[7]), in_reply_to: imapwire.text_of(f[8]),
+                        message_id: imapwire.text_of(f[9]) })
+
+// A BODYSTRUCTURE or BODY value (RFC 9051 section 7.5.2).
+pub struct ImapBody
+    // Whether the body is `multipart`: its `parts` hold the sections.
+    multipart: Bool
+    // The media type in lower case: "text", "image", "multipart".
+    media: Str
+    // The subtype in lower case: "plain", "mixed".
+    subtype: Str
+    // The parameters as name and value in turn: `["charset", "UTF-8"]`.
+    params: [Str]
+    // Content-ID, or "".
+    id: Str
+    // Content-Description, or "".
+    desc: Str
+    // The transfer encoding, or "".
+    encoding: Str
+    // The size in bytes of the encoded body, or -1.
+    size: Int
+    // The lines of a text body, or -1.
+    lines: Int
+    // The MD5 of the body, or "".
+    md5: Str
+    // The disposition, "inline" or "attachment", or "".
+    disposition: Str
+    // The disposition parameters, name and value in turn.
+    disp_params: [Str]
+    // The languages.
+    language: [Str]
+    // The Content-Location, or "".
+    location: Str
+    // The sections of a multipart body, or the body of a `message/rfc822`.
+    parts: [ImapBody]
+    // The envelope of a `message/rfc822` body.
+    envelope: ?ImapEnvelope
+
+// The value of a parameter in a flattened list, or None.  The name is
+// compared without regard to case.
+pub fn param_of(params: [Str], name: Str) -> ?Str
+    let want = str.lower(name)
+    var k = 0
+    while k + 1 < list.len(params)
+        if str.lower(params[k]) == want
+            return Some(params[k + 1])
+        k = k + 2
+    None
+
+// A parameter list value `("charset" "UTF-8")` as name and value in turn.
+fn params_of(v: ImapVal) -> [Str]
+    var out: [Str] = []
+    for e in imapwire.items_of(v)
+        list.push(out, imapwire.text_of(e))
+    out
+
+// The disposition of a `(type (params))` value, as its parts.
+fn disposition_of(v: ImapVal) -> [ImapVal]
+    imapwire.items_of(v)
+
+// A body with nothing set but the media type and subtype.
+fn empty_body(multipart: Bool, media: Str, subtype: Str) -> ImapBody
+    ImapBody { multipart: multipart, media: media, subtype: subtype, params: [], id: "", desc: "",
+               encoding: "", size: -1, lines: -1, md5: "", disposition: "", disp_params: [],
+               language: [], location: "", parts: [], envelope: None }
+
+// The extension data of a body, from index `from` of its fields: the
+// disposition, the language and the location.  (For a multipart body the
+// parameters come first; the caller passes the fields after them.)
+fn with_extension(b: ImapBody, f: [ImapVal], from: Int) -> ImapBody
+    var disposition = ""
+    var disp_params: [Str] = []
+    var language: [Str] = []
+    var location = ""
+    if list.len(f) > from and imapwire.is_list(f[from])
+        let d = disposition_of(f[from])
+        if list.len(d) >= 1
+            disposition = str.lower(imapwire.text_of(d[0]))
+        if list.len(d) >= 2
+            disp_params = params_of(d[1])
+    if list.len(f) > from + 1
+        if imapwire.is_list(f[from + 1])
+            for l in imapwire.items_of(f[from + 1])
+                list.push(language, imapwire.text_of(l))
+        elif not imapwire.is_nil(f[from + 1])
+            list.push(language, imapwire.text_of(f[from + 1]))
+    if list.len(f) > from + 2
+        location = imapwire.text_of(f[from + 2])
+    ImapBody { multipart: b.multipart, media: b.media, subtype: b.subtype, params: b.params,
+               id: b.id, desc: b.desc, encoding: b.encoding, size: b.size, lines: b.lines,
+               md5: b.md5, disposition: disposition, disp_params: disp_params, language: language,
+               location: location, parts: b.parts, envelope: b.envelope }
+
+// A BODYSTRUCTURE value read into a tree of bodies, or None when it does not
+// follow the grammar.
+pub fn body_of(v: ImapVal) -> ?ImapBody
+    let f = imapwire.items_of(v)
+    if list.len(f) < 2
+        return None
+    if imapwire.is_list(f[0])
+        // A multipart body: one or more bodies, then the subtype, then the
+        // extension data: parameters, disposition, language, location.
+        var parts: [ImapBody] = []
+        var k = 0
+        while k < list.len(f) and imapwire.is_list(f[k])
+            match body_of(f[k])
+                None    =>
+                    return None
+                Some(p) => list.push(parts, p)
+            k = k + 1
+        if k >= list.len(f)
+            return None
+        var b = empty_body(true, "multipart", str.lower(imapwire.text_of(f[k])))
+        b = ImapBody { multipart: true, media: "multipart", subtype: b.subtype,
+                       params: b.params, id: "", desc: "", encoding: "", size: -1, lines: -1,
+                       md5: "", disposition: "", disp_params: [], language: [], location: "",
+                       parts: parts, envelope: None }
+        if list.len(f) > k + 1
+            b = ImapBody { multipart: true, media: "multipart", subtype: b.subtype,
+                           params: params_of(f[k + 1]), id: "", desc: "", encoding: "", size: -1,
+                           lines: -1, md5: "", disposition: "", disp_params: [], language: [],
+                           location: "", parts: parts, envelope: None }
+        return Some(with_extension(b, f, k + 2))
+    if list.len(f) < 7
+        return None
+    let media = str.lower(imapwire.text_of(f[0]))
+    let subtype = str.lower(imapwire.text_of(f[1]))
+    var b = ImapBody { multipart: false, media: media, subtype: subtype, params: params_of(f[2]),
+                       id: imapwire.text_of(f[3]), desc: imapwire.text_of(f[4]), encoding: imapwire.text_of(f[5]),
+                       size: imapwire.num_of(f[6]), lines: -1, md5: "", disposition: "", disp_params: [],
+                       language: [], location: "", parts: [], envelope: None }
+    var next = 7
+    if media == "text" and list.len(f) > 7
+        b = ImapBody { multipart: false, media: media, subtype: subtype, params: b.params,
+                       id: b.id, desc: b.desc, encoding: b.encoding, size: b.size,
+                       lines: imapwire.num_of(f[7]), md5: "", disposition: "", disp_params: [], language: [],
+                       location: "", parts: [], envelope: None }
+        next = 8
+    elif media == "message" and subtype == "rfc822" and list.len(f) > 9
+        match body_of(f[8])
+            None        =>
+                return None
+            Some(inner) =>
+                b = ImapBody { multipart: false, media: media, subtype: subtype, params: b.params,
+                               id: b.id, desc: b.desc, encoding: b.encoding, size: b.size,
+                               lines: imapwire.num_of(f[9]), md5: "", disposition: "", disp_params: [],
+                               language: [], location: "", parts: [inner],
+                               envelope: envelope_of(f[7]) }
+                next = 10
+    var md5 = ""
+    if list.len(f) > next
+        md5 = imapwire.text_of(f[next])
+    b = ImapBody { multipart: false, media: b.media, subtype: b.subtype, params: b.params, id: b.id,
+                   desc: b.desc, encoding: b.encoding, size: b.size, lines: b.lines, md5: md5,
+                   disposition: "", disp_params: [], language: [], location: "", parts: b.parts,
+                   envelope: b.envelope }
+    Some(with_extension(b, f, next + 1))
+
+// One data item of a FETCH that holds text: `BODY[...]`, `RFC822`,
+// `RFC822.HEADER`, `RFC822.TEXT`.
+pub struct ImapSection
+    // The item name as written, upper-cased up to the section: `BODY[HEADER]`.
+    name: Str
+    // The text of the section, the literal or the quoted string.
+    data: Str
+    // Whether the data is NIL (the section does not exist).
+    nil: Bool
+
+// A FETCH response read into its items.
+pub struct ImapFetch
+    // The message sequence number.
+    seq: Int
+    // UID, or -1.
+    uid: Int
+    // The flags, or empty.
+    flags: [Str]
+    // Whether the response had a FLAGS item.
+    has_flags: Bool
+    // RFC822.SIZE, or -1.
+    size: Int
+    // INTERNALDATE as written, or "".
+    internaldate: Str
+    // MODSEQ (RFC 7162), or -1.
+    modseq: Int
+    // The envelope, or None.
+    envelope: ?ImapEnvelope
+    // The BODYSTRUCTURE, or None; the BODY item without extension data is read
+    // the same way.
+    body: ?ImapBody
+    // The text sections, in the order they came.
+    sections: [ImapSection]
+
+// A FETCH response (`* 12 FETCH (...)`) read into its items, or None.
+//
+// ```novo
+// use imapresp
+//
+// fn main() [io]
+//     match imapresp.parse_response("* 12 FETCH (UID 4827 FLAGS (\\Seen) RFC822.SIZE 3125)\r\n")
+//         Ok(r) =>
+//             match imapresp.fetch_info(r)
+//                 Some(f) => println("${f.seq} ${f.uid} ${f.size} ${f.flags[0]}")   // 12 4827 3125 \Seen
+//                 None => println("none")
+//         Err(m) => println(m)
+// ```
+pub fn fetch_info(r: ImapResponse) -> ?ImapFetch
+    if not is_data(r, "FETCH") or list.len(r.vals) != 1 or not imapwire.is_list(r.vals[0])
+        return None
+    let items = imapwire.items_of(r.vals[0])
+    if list.len(items) % 2 != 0
+        return None
+    var uid = -1
+    var flags: [Str] = []
+    var has_flags = false
+    var size = -1
+    var internaldate = ""
+    var modseq = -1
+    var envelope: ?ImapEnvelope = None
+    var body: ?ImapBody = None
+    var sections: [ImapSection] = []
+    var k = 0
+    while k < list.len(items)
+        let key = str.upper(imapwire.text_of(items[k]))
+        let v = items[k + 1]
+        if key == "UID"
+            uid = imapwire.num_of(v)
+        elif key == "FLAGS"
+            has_flags = true
+            for fl in imapwire.items_of(v)
+                list.push(flags, imapwire.text_of(fl))
+        elif key == "RFC822.SIZE"
+            size = imapwire.num_of(v)
+        elif key == "INTERNALDATE"
+            internaldate = imapwire.text_of(v)
+        elif key == "MODSEQ"
+            let m = imapwire.items_of(v)
+            if list.len(m) == 1
+                modseq = imapwire.num_of(m[0])
+        elif key == "ENVELOPE"
+            envelope = envelope_of(v)
+        elif key == "BODYSTRUCTURE" or key == "BODY"
+            body = body_of(v)
+            if body == None
+                return None
+        elif str.starts_with(key, "BODY[") or key == "RFC822" or key == "RFC822.HEADER"
+            or key == "RFC822.TEXT"
+            list.push(sections,
+                ImapSection { name: key, data: imapwire.text_of(v), nil: imapwire.is_nil(v) })
+        k = k + 2
+    Some(ImapFetch { seq: r.num, uid: uid, flags: flags, has_flags: has_flags, size: size,
+                     internaldate: internaldate, modseq: modseq, envelope: envelope, body: body,
+                     sections: sections })

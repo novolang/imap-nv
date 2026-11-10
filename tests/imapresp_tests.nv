@@ -1,0 +1,414 @@
+// imapresp_tests.nv — the responses.
+//
+// THE VECTORS are the example dialogues of RFC 9051 (SELECT in section 6.3.2,
+// LIST in 6.3.9, STATUS in 6.3.11, the `fetch 12 full` and `fetch 12
+// body[header]` exchange at the end of section 8, the body structures of
+// section 7.5.2, the continuations of IDLE and AUTHENTICATE), RFC 4731
+// (ESEARCH), RFC 4315 (APPENDUID, COPYUID) and RFC 2342 (NAMESPACE), byte for
+// byte; where the RFC folds a response over several lines to fit its page, the
+// test joins them with single spaces, which is how it goes on the wire.
+
+use std.test
+use imapresp
+use imapwire
+
+// The response a line parses to, or a status response named FAILED.
+fn must(text: Str) -> imapresp.ImapResponse
+    match imapresp.parse_response(text)
+        Ok(r)  => r
+        Err(m) => imapresp.ImapResponse { kind: 1, tag: "", status: 0, has_code: false,
+                                          code: imapresp.ImapCode { name: "", args: [], text: "" },
+                                          text: m, name: "FAILED", num: -1, vals: [] }
+
+// The sentence a bad response gives, or "ok".
+fn refused(text: Str) -> Str
+    match imapresp.parse_response(text)
+        Ok(_)  => "ok"
+        Err(m) => m
+
+@test
+fn test_the_three_kinds() [io]
+    test.case("untagged data with a number before the name")
+    let a = must("* 172 EXISTS\r\n")
+    test.assert_eq(a.kind, imapresp.IMAP_UNTAGGED)
+    test.assert_eq(a.name, "EXISTS")
+    test.assert_eq(a.num, 172)
+    test.assert_eq(a.status, imapresp.IMAP_ST_NONE)
+    test.assert(imapresp.is_data(a, "EXISTS"))
+    test.assert(not imapresp.is_data(a, "RECENT"))
+    test.assert_eq(must("* 2 EXPUNGE").num, 2)
+    test.case("a tagged response with a code (section 6.3.2)")
+    let t = must("A142 OK [READ-WRITE] SELECT completed\r\n")
+    test.assert_eq(t.kind, imapresp.IMAP_TAGGED)
+    test.assert_eq(t.tag, "A142")
+    test.assert_eq(t.status, imapresp.IMAP_ST_OK)
+    test.assert(t.has_code)
+    test.assert_eq(t.code.name, "READ-WRITE")
+    test.assert_eq(t.text, "SELECT completed")
+    test.case("NO with a code, BAD, and a tagged answer with no text")
+    let n = must("a1 NO [TRYCREATE] no such mailbox")
+    test.assert_eq(n.status, imapresp.IMAP_ST_NO)
+    test.assert_eq(n.code.name, "TRYCREATE")
+    test.assert_eq(must("a2 BAD command unknown").status, imapresp.IMAP_ST_BAD)
+    test.assert_eq(must("a3 OK").status, imapresp.IMAP_ST_OK)
+    test.assert_eq(must("a3 OK").text, "")
+    test.case("untagged statuses: OK with a code, BYE, PREAUTH")
+    let ok = must("* OK [UIDVALIDITY 3857529045] UIDs valid\r\n")
+    test.assert_eq(ok.status, imapresp.IMAP_ST_OK)
+    test.assert_eq(ok.name, "OK")
+    test.assert_eq(ok.text, "UIDs valid")
+    test.assert_eq(imapresp.code_num(ok, "UIDVALIDITY"), 3857529045)
+    test.assert_eq(imapresp.code_num(ok, "UIDNEXT"), -1)
+    test.assert_eq(imapresp.code_num(t, "UIDNEXT"), -1)
+    test.assert_eq(must("* BYE IMAP4rev2 server terminating connection").status, imapresp.IMAP_ST_BYE)
+    test.assert_eq(must("* PREAUTH IMAP4rev2 server logged in as Smith").status, imapresp.IMAP_ST_PREAUTH)
+    test.assert_eq(must("* OK").text, "")
+    test.case("a code with no space after it, and one that does not close")
+    test.assert_eq(must("* OK [ALERT]").text, "")
+    test.assert_eq(must("* OK [ALERT]x").text, "x")
+    test.assert(must("* OK [ALERT]").has_code)
+    let open = must("* OK [ALERT no end")
+    test.assert(not open.has_code)
+    test.assert_eq(open.text, "[ALERT no end")
+    test.case("a code with arguments that do not parse keeps its text")
+    let odd = must("* OK [X (a] text")
+    test.assert(odd.has_code)
+    test.assert_eq(odd.code.text, "(a")
+    test.assert_eq(list.len(odd.code.args), 0)
+    test.case("continuation requests")
+    test.assert_eq(must("+ Ready for literal data\r\n").kind, imapresp.IMAP_CONT)
+    test.assert_eq(must("+ Ready for literal data\r\n").text, "Ready for literal data")
+    test.assert_eq(must("+ idling").text, "idling")
+    test.assert_eq(must("+").text, "")
+    test.assert_eq(must("+ YGgGCSqGSIb3EgECAgIAb1kwV6ADAgEFoQMCAQ+iTDBKoAMCARCiQwRB").text,
+                   "YGgGCSqGSIb3EgECAgIAb1kwV6ADAgEFoQMCAQ+iTDBKoAMCARCiQwRB")
+
+@test
+fn test_responses_that_cannot_be_read() [io]
+    test.assert_eq(refused(""), "an empty response")
+    test.assert_eq(refused("\r\n"), "an empty response")
+    test.assert_eq(refused("A1"), "a tagged response needs a status")
+    test.assert_eq(refused("A1 FETCHED all"), "a tagged response ends OK, NO or BAD")
+    test.assert_eq(refused("A1 BYE gone"), "a tagged response ends OK, NO or BAD")
+    test.assert_eq(refused("* 5"), "a number needs a name after it")
+    test.assert_eq(refused("* LIST (a"), "the values of LIST do not follow the grammar")
+    test.assert_eq(refused("* 1 FETCH (UID 1 \"x)"), "the values of FETCH do not follow the grammar")
+    test.assert_eq(refused("* SEARCH"), "ok")
+    test.assert_eq(refused("* LIST (a)(b)"), "the values of LIST do not follow the grammar")
+
+@test
+fn test_capability_enabled_and_flags() [io]
+    let c = must("* CAPABILITY IMAP4rev2 STARTTLS AUTH=PLAIN LITERAL+\r\n")
+    let caps = imapresp.capabilities(c)
+    test.assert_eq(list.len(caps), 4)
+    test.assert_eq(caps[2], "AUTH=PLAIN")
+    test.assert(imapresp.has_capability(caps, "starttls"))
+    test.assert(imapresp.has_capability(caps, "IMAP4REV2"))
+    test.assert(not imapresp.has_capability(caps, "IDLE"))
+    test.case("a capability code on a status")
+    let g = must("* OK [CAPABILITY IMAP4rev2 LITERAL+] ready\r\n")
+    test.assert_eq(list.len(imapresp.capabilities(g)), 2)
+    test.assert_eq(list.len(imapresp.capabilities(must("* 1 EXISTS"))), 0)
+    test.assert_eq(list.len(imapresp.capabilities(must("* OK [ALERT] x"))), 0)
+    test.case("ENABLED")
+    test.assert_eq(imapresp.enabled(must("* ENABLED UTF8=ACCEPT"))[0], "UTF8=ACCEPT")
+    test.assert_eq(list.len(imapresp.enabled(must("* 1 EXISTS"))), 0)
+    test.case("FLAGS and PERMANENTFLAGS, the examples of section 6.3.2")
+    let fl = imapresp.flags_of(must("* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n"))
+    test.assert_eq(list.len(fl), 5)
+    test.assert_eq(fl[0], "\\Answered")
+    let pf = imapresp.flags_of(must("* OK [PERMANENTFLAGS (\\Deleted \\Seen \\*)] Limited\r\n"))
+    test.assert_eq(list.len(pf), 3)
+    test.assert_eq(pf[2], "\\*")
+    test.assert_eq(list.len(imapresp.flags_of(must("* 1 EXISTS"))), 0)
+    test.assert_eq(list.len(imapresp.flags_of(must("* OK [UIDNEXT 4] x"))), 0)
+
+@test
+fn test_list_entries() [io]
+    test.case("a bare name and the attributes of RFC 9051 section 6.3.9")
+    match imapresp.list_info(must("* LIST () \"/\" INBOX\r\n"), true)
+        Some(l) =>
+            test.assert_eq(l.name, "INBOX")
+            test.assert_eq(l.delim, "/")
+            test.assert_eq(list.len(l.attrs), 0)
+        None    => test.fail("list")
+    match imapresp.list_info(must("* LIST (\\Subscribed \\NonExistent) \"/\" \"Fruit/Peach\"\r\n"), true)
+        Some(l) =>
+            test.assert(imapresp.has_attr(l, "\\subscribed"))
+            test.assert(imapresp.has_attr(l, "\\NonExistent"))
+            test.assert(not imapresp.has_attr(l, "\\Noselect"))
+            test.assert_eq(l.name, "Fruit/Peach")
+        None    => test.fail("list")
+    test.case("the extended form: OLDNAME (RFC 9051) and CHILDINFO (RFC 5258)")
+    match imapresp.list_info(must("* LIST () \"/\" \"NewMailbox\" (\"OLDNAME\" (\"OldMailbox\"))\r\n"), true)
+        Some(l) =>
+            test.assert_eq(list.len(l.extended), 1)
+            test.assert_eq(imapwire.text_of(imapwire.items_of(l.extended[0])[0]), "OLDNAME")
+        None    => test.fail("list")
+    test.case("NIL for the delimiter, and an empty name")
+    match imapresp.list_info(must("* LIST (\\Noselect) NIL \"\"\r\n"), true)
+        Some(l) =>
+            test.assert_eq(l.delim, "")
+            test.assert_eq(l.name, "")
+        None    => test.fail("list")
+    test.case("a name in modified UTF-7 is decoded when UTF-8 is not enabled")
+    match imapresp.list_info(must("* LIST (\\HasNoChildren) \"/\" \"Entw&APw-rfe\"\r\n"), false)
+        Some(l) =>
+            test.assert_eq(l.name, "Entw\u{fc}rfe")
+            test.assert_eq(l.wire_name, "Entw&APw-rfe")
+        None    => test.fail("list")
+    test.case("LSUB is read the same way; other responses and bad ones are None")
+    test.assert(imapresp.list_info(must("* LSUB () \".\" foo"), true) != None)
+    test.assert(imapresp.list_info(must("* 1 EXISTS"), true) == None)
+    test.assert(imapresp.list_info(must("* LIST () \"/\""), true) == None)
+    test.assert(imapresp.list_info(must("* LIST NIL \"/\" x"), true) == None)
+    test.assert(imapresp.list_info(must("* LIST () \"/\" \"a&AGE-\""), false) == None)
+
+@test
+fn test_status_search_and_namespace() [io]
+    test.case("STATUS from section 6.3.11, and with every item")
+    match imapresp.status_info(must("* STATUS blurdybloop (MESSAGES 231 UIDNEXT 44292)\r\n"), true)
+        Some(s) =>
+            test.assert_eq(s.mailbox, "blurdybloop")
+            test.assert_eq(s.messages, 231)
+            test.assert_eq(s.uidnext, 44292)
+            test.assert_eq(s.recent, -1)
+        None    => test.fail("status")
+    match imapresp.status_info(must("* STATUS \"INBOX\" (MESSAGES 1 RECENT 2 UIDNEXT 3 UIDVALIDITY 4 UNSEEN 5 SIZE 6 HIGHESTMODSEQ 7 DELETED 8)"),
+        true)
+        Some(s) =>
+            test.assert_eq(s.messages, 1)
+            test.assert_eq(s.recent, 2)
+            test.assert_eq(s.uidnext, 3)
+            test.assert_eq(s.uidvalidity, 4)
+            test.assert_eq(s.unseen, 5)
+            test.assert_eq(s.size, 6)
+            test.assert_eq(s.highestmodseq, 7)
+            test.assert_eq(s.deleted, 8)
+        None    => test.fail("status")
+    test.assert(imapresp.status_info(must("* STATUS x (MESSAGES)"), true) == None)
+    test.assert(imapresp.status_info(must("* STATUS x y"), true) == None)
+    test.assert(imapresp.status_info(must("* 1 EXISTS"), true) == None)
+    test.assert(imapresp.status_info(must("* STATUS \"a&AGE-\" (MESSAGES 1)"), false) == None)
+
+    test.case("SEARCH, with and without matches")
+    test.assert_eq(imapresp.search_numbers(must("* SEARCH 2 84 882\r\n")), [2, 84, 882])
+    test.assert_eq(list.len(imapresp.search_numbers(must("* SEARCH"))), 0)
+    test.assert_eq(list.len(imapresp.search_numbers(must("* 1 EXISTS"))), 0)
+
+    test.case("ESEARCH from RFC 4731")
+    match imapresp.esearch_info(must("* ESEARCH (TAG \"A282\") MIN 2 COUNT 3\r\n"))
+        Some(e) =>
+            test.assert_eq(e.tag, "A282")
+            test.assert(not e.uid)
+            test.assert_eq(e.min, 2)
+            test.assert_eq(e.count, 3)
+            test.assert_eq(e.max, -1)
+        None    => test.fail("esearch")
+    match imapresp.esearch_info(must("* ESEARCH (TAG \"A283\") ALL 2,10:11\r\n"))
+        Some(e) => test.assert_eq(list.len(e.all), 2)
+        None    => test.fail("esearch")
+    match imapresp.esearch_info(must("* ESEARCH UID MAX 19 COUNT 5 ALL 4:19,21,28\r\n"))
+        Some(e) =>
+            test.assert(e.uid)
+            test.assert_eq(e.max, 19)
+            test.assert_eq(e.tag, "")
+            test.assert_eq(list.len(e.all), 3)
+        None    => test.fail("esearch")
+    test.assert(imapresp.esearch_info(must("* ESEARCH (TAG \"x\") UID")) != None)
+    test.assert(imapresp.esearch_info(must("* ESEARCH (TAG \"x\") ALL")) != None)
+    test.assert(imapresp.esearch_info(must("* 1 EXISTS")) == None)
+
+    test.case("NAMESPACE from RFC 2342")
+    match imapresp.namespaces(must("* NAMESPACE ((\"\" \"/\")) NIL ((\"Public Folders/\" \"/\"))\r\n"))
+        Some(n) =>
+            test.assert_eq(list.len(n.personal), 1)
+            test.assert_eq(n.personal[0].prefix, "")
+            test.assert_eq(n.personal[0].delim, "/")
+            test.assert_eq(list.len(n.other), 0)
+            test.assert_eq(n.shared[0].prefix, "Public Folders/")
+        None    => test.fail("namespace")
+    test.assert(imapresp.namespaces(must("* NAMESPACE NIL NIL")) == None)
+    test.assert(imapresp.namespaces(must("* 1 EXISTS")) == None)
+
+@test
+fn test_uid_codes() [io]
+    test.case("APPENDUID and COPYUID, RFC 4315")
+    match imapresp.uid_result(must("A003 OK [APPENDUID 38505 3955] APPEND completed\r\n"))
+        Some(u) =>
+            test.assert_eq(u.uidvalidity, 38505)
+            test.assert_eq(list.len(u.source), 0)
+            test.assert_eq(u.dest[0].lo, 3955)
+        None    => test.fail("appenduid")
+    match imapresp.uid_result(must("A004 OK [COPYUID 38505 304,319:320 3956:3958] Done\r\n"))
+        Some(u) =>
+            test.assert_eq(u.uidvalidity, 38505)
+            test.assert_eq(list.len(u.source), 2)
+            test.assert_eq(u.dest[0].hi, 3958)
+        None    => test.fail("copyuid")
+    test.assert(imapresp.uid_result(must("A1 OK [APPENDUID 1 x] done")) == None)
+    test.assert(imapresp.uid_result(must("A1 OK [COPYUID 1 x 2] done")) == None)
+    test.assert(imapresp.uid_result(must("A1 OK [COPYUID 1 2 x] done")) == None)
+    test.assert(imapresp.uid_result(must("A1 OK [APPENDUID 1] done")) == None)
+    test.assert(imapresp.uid_result(must("A1 OK done")) == None)
+
+fn rfc_fetch_full() -> Str
+    "* 12 FETCH (FLAGS (\\Seen) INTERNALDATE \"17-Jul-1996 02:44:25 -0700\" RFC822.SIZE 4286 ENVELOPE (\"Wed, 17 Jul 1996 02:23:25 -0700 (PDT)\" \"IMAP4rev2 WG mtg summary and minutes\" ((\"Terry Gray\" NIL \"gray\" \"cac.washington.edu\")) ((\"Terry Gray\" NIL \"gray\" \"cac.washington.edu\")) ((\"Terry Gray\" NIL \"gray\" \"cac.washington.edu\")) ((NIL NIL \"imap\" \"cac.washington.edu\")) ((NIL NIL \"minutes\" \"CNRI.Reston.VA.US\") (\"John Klensin\" NIL \"KLENSIN\" \"MIT.EDU\")) NIL NIL \"<B27397-0100000@cac.washington.ed>\") BODY (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"US-ASCII\") NIL NIL \"7BIT\" 3028 92))\r\n"
+
+@test
+fn test_fetch_full_from_rfc_9051() [io]
+    match imapresp.fetch_info(must(rfc_fetch_full()))
+        Some(f) =>
+            test.assert_eq(f.seq, 12)
+            test.assert_eq(f.uid, -1)
+            test.assert(f.has_flags)
+            test.assert_eq(f.flags[0], "\\Seen")
+            test.assert_eq(f.internaldate, "17-Jul-1996 02:44:25 -0700")
+            test.assert_eq(f.size, 4286)
+            match f.envelope
+                Some(e) =>
+                    test.assert_eq(e.date, "Wed, 17 Jul 1996 02:23:25 -0700 (PDT)")
+                    test.assert_eq(e.subject, "IMAP4rev2 WG mtg summary and minutes")
+                    test.assert_eq(list.len(e.from), 1)
+                    test.assert_eq(e.from[0].name, "Terry Gray")
+                    test.assert_eq(e.from[0].mailbox, "gray")
+                    test.assert_eq(e.from[0].host, "cac.washington.edu")
+                    test.assert_eq(e.from[0].adl, "")
+                    test.assert_eq(e.to[0].name, "")
+                    test.assert_eq(e.to[0].mailbox, "imap")
+                    test.assert_eq(list.len(e.cc), 2)
+                    test.assert_eq(e.cc[1].name, "John Klensin")
+                    test.assert_eq(list.len(e.bcc), 0)
+                    test.assert_eq(e.in_reply_to, "")
+                    test.assert_eq(e.message_id, "<B27397-0100000@cac.washington.ed>")
+                    test.assert_eq(list.len(e.sender), 1)
+                    test.assert_eq(list.len(e.reply_to), 1)
+                None    => test.fail("envelope")
+            match f.body
+                Some(b) =>
+                    test.assert(not b.multipart)
+                    test.assert_eq(b.media, "text")
+                    test.assert_eq(b.subtype, "plain")
+                    test.assert_eq(imapresp.param_of(b.params, "charset") ?? "none", "US-ASCII")
+                    test.assert_eq(b.encoding, "7BIT")
+                    test.assert_eq(b.size, 3028)
+                    test.assert_eq(b.lines, 92)
+                None    => test.fail("body")
+        None    => test.fail("fetch")
+
+@test
+fn test_fetch_with_a_literal_and_other_items() [io]
+    test.case("BODY[HEADER] as a literal, the exchange at the end of section 8")
+    let hdr = "Date: Wed, 17 Jul 1996 02:23:25 -0700 (PDT)\r\nSubject: hi\r\n\r\n"
+    let text = "* 12 FETCH (BODY[HEADER] {" + str.from_int(str.len(hdr)) + "}\r\n" + hdr + ")\r\n"
+    test.assert_eq(imapwire.frame_len(text), str.len(text))
+    match imapresp.fetch_info(must(text))
+        Some(f) =>
+            test.assert_eq(list.len(f.sections), 1)
+            test.assert_eq(f.sections[0].name, "BODY[HEADER]")
+            test.assert_eq(f.sections[0].data, hdr)
+            test.assert(not f.sections[0].nil)
+        None    => test.fail("fetch")
+    test.case("UID, FLAGS and RFC822.SIZE (section 6.4.9), MODSEQ, and several sections")
+    match imapresp.fetch_info(must("* 23 FETCH (FLAGS (\\Seen) RFC822.SIZE 44827 UID 447 MODSEQ (624140003))\r\n"))
+        Some(f) =>
+            test.assert_eq(f.uid, 447)
+            test.assert_eq(f.size, 44827)
+            test.assert_eq(f.modseq, 624140003)
+        None    => test.fail("fetch")
+    match imapresp.fetch_info(must("* 1 FETCH (RFC822 \"abc\" RFC822.HEADER NIL BODY[TEXT]<0> \"x\" FLAGS ())\r\n"))
+        Some(f) =>
+            test.assert_eq(list.len(f.sections), 3)
+            test.assert_eq(f.sections[0].data, "abc")
+            test.assert(f.sections[1].nil)
+            test.assert_eq(f.sections[2].name, "BODY[TEXT]<0>")
+            test.assert(f.has_flags)
+            test.assert_eq(list.len(f.flags), 0)
+        None    => test.fail("fetch")
+    match imapresp.fetch_info(must("* 1 FETCH (RFC822.TEXT \"t\" MODSEQ (x y) FUTURE 5)"))
+        Some(f) =>
+            test.assert_eq(f.sections[0].name, "RFC822.TEXT")
+            test.assert_eq(f.modseq, -1)
+        None    => test.fail("fetch")
+    test.case("not a FETCH, an odd list, a bad body")
+    test.assert(imapresp.fetch_info(must("* 1 EXISTS")) == None)
+    test.assert(imapresp.fetch_info(must("* 1 FETCH x")) == None)
+    test.assert(imapresp.fetch_info(must("* 1 FETCH (UID)")) == None)
+    test.assert(imapresp.fetch_info(must("* 1 FETCH (BODYSTRUCTURE (\"TEXT\"))")) == None)
+
+fn body_of_text(text: Str) -> imapresp.ImapBody
+    var c = imapwire.cursor(text)
+    match imapresp.body_of(imapwire.read_value(var c))
+        Some(b) => b
+        None    => imapresp.ImapBody { multipart: false, media: "FAILED", subtype: "", params: [], id: "", desc: "",
+                                    encoding: "", size: -1, lines: -1, md5: "", disposition: "",
+                                    disp_params: [], language: [], location: "", parts: [], envelope: None }
+
+@test
+fn test_body_structures_of_section_7_5_2() [io]
+    test.case("a two-part message: a text and a base64 text attachment")
+    let two = body_of_text("((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"US-ASCII\") NIL NIL \"7BIT\" 1152 23) (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"US-ASCII\" \"NAME\" \"cc.diff\") \"<960723163407.20117h@cac.washington.edu>\" \"Compiler diff\" \"BASE64\" 4554 73) \"MIXED\")")
+    test.assert(two.multipart)
+    test.assert_eq(two.media, "multipart")
+    test.assert_eq(two.subtype, "mixed")
+    test.assert_eq(list.len(two.parts), 2)
+    test.assert_eq(two.parts[0].size, 1152)
+    test.assert_eq(two.parts[0].lines, 23)
+    test.assert_eq(two.parts[1].id, "<960723163407.20117h@cac.washington.edu>")
+    test.assert_eq(two.parts[1].desc, "Compiler diff")
+    test.assert_eq(two.parts[1].encoding, "BASE64")
+    test.assert_eq(imapresp.param_of(two.parts[1].params, "NAME") ?? "none", "cc.diff")
+    test.assert(imapresp.param_of(two.parts[1].params, "missing") == None)
+    test.case("extension data of a multipart: parameters, disposition, language, location")
+    let ext = body_of_text("((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1) (\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 2 1) \"ALTERNATIVE\" (\"BOUNDARY\" \"xyz\") (\"INLINE\" (\"FILENAME\" \"a.txt\")) (\"EN\") \"http://example.com/x\")")
+    test.assert_eq(ext.subtype, "alternative")
+    test.assert_eq(imapresp.param_of(ext.params, "boundary") ?? "none", "xyz")
+    test.assert_eq(ext.disposition, "inline")
+    test.assert_eq(imapresp.param_of(ext.disp_params, "filename") ?? "none", "a.txt")
+    test.assert_eq(ext.language[0], "EN")
+    test.assert_eq(ext.location, "http://example.com/x")
+    test.case("a multipart with only its subtype")
+    let bare = body_of_text("((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1) \"MIXED\")")
+    test.assert_eq(list.len(bare.params), 0)
+    test.assert_eq(bare.disposition, "")
+    test.case("a simple part with its extension data")
+    let one = body_of_text("(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 10 2 \"md5x\" (\"ATTACHMENT\" (\"FILENAME\" \"x\")) \"en\" \"loc\")")
+    test.assert_eq(one.md5, "md5x")
+    test.assert_eq(one.disposition, "attachment")
+    test.assert_eq(one.language[0], "en")
+    test.assert_eq(one.location, "loc")
+    test.case("a part with a language list of NIL")
+    let nl = body_of_text("(\"IMAGE\" \"PNG\" NIL NIL NIL \"BASE64\" 500 NIL NIL NIL)")
+    test.assert_eq(nl.media, "image")
+    test.assert_eq(nl.size, 500)
+    test.assert_eq(nl.lines, -1)
+    test.assert_eq(list.len(nl.language), 0)
+    test.case("a message/rfc822 part holds the envelope and the body of the message inside")
+    let inner = body_of_text("(\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 100 (\"Wed, 17 Jul 1996\" \"sub\" NIL NIL NIL NIL NIL NIL NIL \"<id>\") (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 50 3) 5)")
+    test.assert_eq(inner.subtype, "rfc822")
+    test.assert_eq(inner.lines, 5)
+    test.assert_eq(list.len(inner.parts), 1)
+    test.assert_eq(inner.parts[0].lines, 3)
+    match inner.envelope
+        Some(e) => test.assert_eq(e.subject, "sub")
+        None    => test.fail("envelope")
+    test.case("faults")
+    test.assert_eq(body_of_text("(\"TEXT\")").media, "FAILED")
+    test.assert_eq(body_of_text("((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1))").media, "FAILED")
+    test.assert_eq(body_of_text("(\"TEXT\" \"PLAIN\" NIL)").media, "FAILED")
+    test.assert_eq(body_of_text("((\"TEXT\") \"MIXED\")").media, "FAILED")
+    test.assert_eq(body_of_text("((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1) (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1))").media,
+        "FAILED")
+    test.assert_eq(body_of_text("(\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 100 NIL (\"TEXT\") 5)").media,
+        "FAILED")
+    test.assert_eq(body_of_text("(\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 100)").media, "message")
+    test.assert(imapresp.envelope_of(imapwire.IList([])) == None)
+
+@test
+fn test_a_fetch_of_a_bodystructure() [io]
+    match imapresp.fetch_info(must("* 1 FETCH (UID 9 BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1) \"MIXED\"))"))
+        Some(f) =>
+            match f.body
+                Some(b) => test.assert(b.multipart)
+                None    => test.fail("body")
+        None    => test.fail("fetch")

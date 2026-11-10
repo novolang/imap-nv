@@ -1,0 +1,178 @@
+// imapcmd_tests.nv — the commands as bytes.
+//
+// THE EXPECTED BYTES are written out from the syntax of RFC 9051 section 6
+// and its examples (A142 SELECT INBOX, the APPEND of section 6.3.12 with a
+// literal, the LIST arguments), from RFC 5258 (the extended LIST with its
+// selection and RETURN options) and from RFC 7888 (the `{n+}` form).  A tag is
+// "A001" throughout.  Strings follow the rule of section 4: an atom as it is,
+// a quoted string when it can be one, a literal otherwise.
+
+use std.str
+use std.test
+use imapcmd
+use imapseq
+
+// The first chunk of the encoded command, or the error.
+fn wire(c: imapcmd.ImapCommand) -> Str
+    match imapcmd.encode(c, "A001", false, 0)
+        Ok(w)  => str.join(w.chunks, "|")
+        Err(m) => "ERR " + m
+
+fn wire_utf8(c: imapcmd.ImapCommand) -> Str
+    match imapcmd.encode(c, "A001", true, 0)
+        Ok(w)  => str.join(w.chunks, "|")
+        Err(m) => "ERR " + m
+
+@test
+fn test_commands_without_arguments() [io]
+    test.assert_eq(wire(imapcmd.capability()), "A001 CAPABILITY\r\n")
+    test.assert_eq(wire(imapcmd.noop()), "A001 NOOP\r\n")
+    test.assert_eq(wire(imapcmd.logout()), "A001 LOGOUT\r\n")
+    test.assert_eq(wire(imapcmd.check()), "A001 CHECK\r\n")
+    test.assert_eq(wire(imapcmd.close()), "A001 CLOSE\r\n")
+    test.assert_eq(wire(imapcmd.unselect()), "A001 UNSELECT\r\n")
+    test.assert_eq(wire(imapcmd.expunge()), "A001 EXPUNGE\r\n")
+    test.assert_eq(wire(imapcmd.namespace()), "A001 NAMESPACE\r\n")
+    test.assert_eq(wire(imapcmd.idle()), "A001 IDLE\r\n")
+    test.assert_eq(imapcmd.done(), "DONE\r\n")
+    test.assert_eq(imapcmd.capability().name, "CAPABILITY")
+
+@test
+fn test_login_and_the_three_forms_of_a_string() [io]
+    test.case("atoms go as they are")
+    test.assert_eq(wire(imapcmd.login("alice", "secret")), "A001 LOGIN alice secret\r\n")
+    test.case("a space, a quote or a backslash makes a quoted string")
+    test.assert_eq(wire(imapcmd.login("alice", "p w")), "A001 LOGIN alice \"p w\"\r\n")
+    test.assert_eq(wire(imapcmd.login("al\"ice", "a\\b")), "A001 LOGIN \"al\\\"ice\" \"a\\\\b\"\r\n")
+    test.case("an empty string is two quotes")
+    test.assert_eq(wire(imapcmd.login("alice", "")), "A001 LOGIN alice \"\"\r\n")
+    test.case("a CR or LF makes a synchronising literal: the chunk after it waits")
+    match imapcmd.encode(imapcmd.login("alice", "a\nb"), "A001", false, 0)
+        Ok(w)  =>
+            test.assert_eq(list.len(w.chunks), 2)
+            test.assert_eq(w.chunks[0], "A001 LOGIN alice {3}\r\n")
+            test.assert_eq(w.chunks[1], "a\nb\r\n")
+            test.assert(not w.waits[0])
+            test.assert(w.waits[1])
+        Err(m) => test.fail(m)
+    test.case("a literal in the middle: the text after it is in the chunk that waits")
+    match imapcmd.encode(imapcmd.login("a\nb", "pw"), "A001", false, 0)
+        Ok(w)  =>
+            test.assert_eq(w.chunks[0], "A001 LOGIN {3}\r\n")
+            test.assert_eq(w.chunks[1], "a\nb pw\r\n")
+        Err(m) => test.fail(m)
+    test.case("two literals: two waits")
+    match imapcmd.encode(imapcmd.login("a\nb", "c\nd"), "A001", false, 0)
+        Ok(w)  =>
+            test.assert_eq(list.len(w.chunks), 3)
+            test.assert(w.waits[1])
+            test.assert(w.waits[2])
+            test.assert_eq(w.chunks[2], "c\nd\r\n")
+        Err(m) => test.fail(m)
+    test.case("non-ASCII text is a literal unless UTF-8 is enabled")
+    match imapcmd.encode(imapcmd.login("j\u{f6}rg", "pw"), "A001", false, 0)
+        Ok(w)  => test.assert_eq(w.chunks[0], "A001 LOGIN {5}\r\n")
+        Err(m) => test.fail(m)
+    test.assert_eq(wire_utf8(imapcmd.login("j\u{f6}rg", "pw")), "A001 LOGIN \"j\u{f6}rg\" pw\r\n")
+
+@test
+fn test_literal_plus_and_literal_minus() [io]
+    test.case("LITERAL+ (RFC 7888): the literal goes at once, in one chunk")
+    match imapcmd.encode(imapcmd.login("alice", "a\nb"), "A001", false, 1000000)
+        Ok(w)  =>
+            test.assert_eq(list.len(w.chunks), 1)
+            test.assert_eq(w.chunks[0], "A001 LOGIN alice {3+}\r\na\nb\r\n")
+            test.assert(not w.waits[0])
+        Err(m) => test.fail(m)
+    test.case("LITERAL- takes {n+} up to 4096 bytes and no more")
+    match imapcmd.encode(imapcmd.login("alice", "a\nb"), "A001", false, 4096)
+        Ok(w)  => test.assert_eq(list.len(w.chunks), 1)
+        Err(m) => test.fail(m)
+    let big = str.repeat("x\n", 2500)
+    match imapcmd.encode(imapcmd.login("alice", big), "A001", false, 4096)
+        Ok(w)  =>
+            test.assert_eq(list.len(w.chunks), 2)
+            test.assert_eq(w.chunks[0], "A001 LOGIN alice {5000}\r\n")
+        Err(m) => test.fail(m)
+
+@test
+fn test_mailbox_commands_and_name_forms() [io]
+    test.assert_eq(wire(imapcmd.select("INBOX")), "A001 SELECT INBOX\r\n")
+    test.assert_eq(wire(imapcmd.examine("INBOX")), "A001 EXAMINE INBOX\r\n")
+    test.assert_eq(wire(imapcmd.create("owatagusiam/")), "A001 CREATE owatagusiam/\r\n")
+    test.assert_eq(wire(imapcmd.delete("blurdybloop")), "A001 DELETE blurdybloop\r\n")
+    test.assert_eq(wire(imapcmd.rename("blurdybloop", "sarasoop")), "A001 RENAME blurdybloop sarasoop\r\n")
+    test.assert_eq(wire(imapcmd.subscribe("#news.comp.mail.mime")), "A001 SUBSCRIBE #news.comp.mail.mime\r\n")
+    test.assert_eq(wire(imapcmd.unsubscribe("#news.comp.mail.mime")), "A001 UNSUBSCRIBE #news.comp.mail.mime\r\n")
+    test.case("a name with a space is quoted")
+    test.assert_eq(wire(imapcmd.select("My Mail")), "A001 SELECT \"My Mail\"\r\n")
+    test.case("a non-ASCII name is modified UTF-7 without UTF-8, and UTF-8 with it")
+    test.assert_eq(wire(imapcmd.select("Entw\u{fc}rfe")), "A001 SELECT Entw&APw-rfe\r\n")
+    test.assert_eq(wire_utf8(imapcmd.select("Entw\u{fc}rfe")), "A001 SELECT \"Entw\u{fc}rfe\"\r\n")
+    test.case("a name that is not valid UTF-8 is refused, in either form")
+    test.assert_eq(wire(imapcmd.select("a\xffb")), "ERR the mailbox name is not valid UTF-8")
+    test.assert_eq(wire_utf8(imapcmd.select("a\xffb")), "ERR the mailbox name is not valid UTF-8")
+    test.case("LIST keeps its wildcards by quoting them")
+    test.assert_eq(wire(imapcmd.list("", "*")), "A001 LIST \"\" \"*\"\r\n")
+    test.assert_eq(wire(imapcmd.list("~/Mail/", "%")), "A001 LIST ~/Mail/ \"%\"\r\n")
+    test.assert_eq(wire(imapcmd.list("", "")), "A001 LIST \"\" \"\"\r\n")
+    test.case("the extended LIST of RFC 5258")
+    test.assert_eq(wire(imapcmd.list_extended(["SUBSCRIBED", "RECURSIVEMATCH"], "", ["*"], ["CHILDREN"])),
+                   "A001 LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"*\" RETURN (CHILDREN)\r\n")
+    test.assert_eq(wire(imapcmd.list_extended([], "", ["INBOX", "Drafts", "Sent/%"], [])),
+                   "A001 LIST \"\" (INBOX Drafts \"Sent/%\")\r\n")
+    test.assert_eq(wire(imapcmd.list_extended(["REMOTE"], "", ["a"], ["STATUS (MESSAGES)", "CHILDREN"])),
+                   "A001 LIST (REMOTE) \"\" a RETURN (STATUS (MESSAGES) CHILDREN)\r\n")
+    test.assert_eq(wire(imapcmd.status("blurdybloop", ["MESSAGES", "UIDNEXT"])),
+                   "A001 STATUS blurdybloop (MESSAGES UIDNEXT)\r\n")
+
+@test
+fn test_append_has_a_literal() [io]
+    test.case("the example of section 6.3.12: a flag, a date and a literal")
+    let msg = "Subject: hi\r\n\r\nhello\r\n"
+    match imapcmd.encode(imapcmd.append("saved-messages", ["\\Seen"], "17-Jul-1996 02:44:25 -0700", msg),
+                         "A001", false, 0)
+        Ok(w)  =>
+            test.assert_eq(list.len(w.chunks), 2)
+            test.assert_eq(w.chunks[0],
+                "A001 APPEND saved-messages (\\Seen) \"17-Jul-1996 02:44:25 -0700\" {" + str.from_int(str.len(msg)) + "}\r\n")
+            test.assert_eq(w.chunks[1], msg + "\r\n")
+            test.assert(w.waits[1])
+        Err(m) => test.fail(m)
+    test.case("no flags and no date; with LITERAL+")
+    match imapcmd.encode(imapcmd.append("INBOX", [], "", "abc"), "A001", false, 100)
+        Ok(w)  =>
+            test.assert_eq(list.len(w.chunks), 1)
+            test.assert_eq(w.chunks[0], "A001 APPEND INBOX {3+}\r\nabc\r\n")
+        Err(m) => test.fail(m)
+    test.case("a message that is plain text is still a literal")
+    match imapcmd.encode(imapcmd.append("INBOX", [], "", "abc"), "A001", false, 0)
+        Ok(w)  => test.assert_eq(w.chunks[0], "A001 APPEND INBOX {3}\r\n")
+        Err(m) => test.fail(m)
+
+@test
+fn test_message_commands() [io]
+    let set = imapseq.parse("2:4,9") ?? []
+    test.assert_eq(wire(imapcmd.search("UNSEEN FROM \"smith\"")), "A001 SEARCH UNSEEN FROM \"smith\"\r\n")
+    test.assert_eq(wire(imapcmd.uid_search("RETURN (MIN COUNT) ALL")),
+        "A001 UID SEARCH RETURN (MIN COUNT) ALL\r\n")
+    test.assert_eq(wire(imapcmd.fetch(set, "(UID FLAGS)")), "A001 FETCH 2:4,9 (UID FLAGS)\r\n")
+    test.assert_eq(wire(imapcmd.uid_fetch(imapseq.range(1, imapseq.SEQ_STAR), "BODY.PEEK[HEADER]")),
+                   "A001 UID FETCH 1:* BODY.PEEK[HEADER]\r\n")
+    test.assert_eq(wire(imapcmd.store(imapseq.single(12), "+FLAGS", ["\\Deleted"])),
+                   "A001 STORE 12 +FLAGS (\\Deleted)\r\n")
+    test.assert_eq(wire(imapcmd.uid_store(set, "-FLAGS.SILENT", ["\\Seen", "\\Flagged"])),
+                   "A001 UID STORE 2:4,9 -FLAGS.SILENT (\\Seen \\Flagged)\r\n")
+    test.assert_eq(wire(imapcmd.copy(imapseq.range(2, 4), "MEETING")), "A001 COPY 2:4 MEETING\r\n")
+    test.assert_eq(wire(imapcmd.uid_copy(set, "Archive 2025")), "A001 UID COPY 2:4,9 \"Archive 2025\"\r\n")
+    test.assert_eq(wire(imapcmd.move(imapseq.single(3), "Trash")), "A001 MOVE 3 Trash\r\n")
+    test.assert_eq(wire(imapcmd.uid_move(set, "Trash")), "A001 UID MOVE 2:4,9 Trash\r\n")
+    test.assert_eq(wire(imapcmd.uid_expunge(imapseq.range(3000, 3002))), "A001 UID EXPUNGE 3000:3002\r\n")
+    test.assert_eq(imapcmd.uid_fetch(set, "ALL").name, "UID FETCH")
+
+@test
+fn test_session_start_commands() [io]
+    test.assert_eq(wire(imapcmd.authenticate("PLAIN", "")), "A001 AUTHENTICATE PLAIN\r\n")
+    test.assert_eq(wire(imapcmd.authenticate("PLAIN", "AGFsaWNlAHNlY3JldA==")),
+                   "A001 AUTHENTICATE PLAIN AGFsaWNlAHNlY3JldA==\r\n")
+    test.assert_eq(wire(imapcmd.enable(["UTF8=ACCEPT", "CONDSTORE"])), "A001 ENABLE UTF8=ACCEPT CONDSTORE\r\n")

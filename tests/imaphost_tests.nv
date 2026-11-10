@@ -1,0 +1,174 @@
+// imaphost_tests.nv — the loop over a transport, with a recorded exchange.
+//
+// The transport is a tape: what the server says is a list of reads, and what
+// the client sends is written to a log.  The dialogues are those of RFC 9051
+// (greeting, LOGIN, SELECT), RFC 7888 (a literal) and the AUTHENTICATE and IDLE
+// exchanges of the other tests, read here through the loop.
+
+use std.test
+use imapcmd
+use imaphost
+use imapresp
+use imapsession
+
+// What the server will say, one read at a time, and how far the client has
+// read.
+var tape: [Str] = []
+var tape_pos    = 0
+// What the client sent.
+var sent: [Str] = []
+// Whether the transport refuses to send.
+var broken = false
+
+// Load the tape and clear the log.
+fn rewind(reads: [Str])
+    tape = reads[:]
+    tape_pos = 0
+    sent = []
+    broken = false
+
+// A transport over the tape above.
+struct Tape
+    open: Bool
+
+impl ImapTransport[mutate] for Tape
+    fn imap_send(self, data: Str) -> Bool [mutate]
+        if broken
+            return false
+        list.push(sent, data)
+        true
+
+    fn imap_recv(self) -> ?Str [mutate]
+        if tape_pos >= list.len(tape)
+            return None
+        tape_pos = tape_pos + 1
+        Some(tape[tape_pos - 1])
+
+fn log() -> Str
+    str.join(sent, "")
+
+@test
+fn test_greeting_login_and_select_through_the_loop() [io, mutate]
+    rewind(["* OK [CAPABILITY IMAP4rev2 LITERAL+] ready\r\n",
+            "A0001 OK LOGIN completed\r\n",
+            "* 172 EXISTS\r\n* OK [UIDVALIDITY 3857529045] UIDs valid\r\n",
+            "A0002 OK [READ-WRITE] SELECT completed\r\n"])
+    let t = Tape { open: true }
+    var s = imapsession.new_session()
+    test.case("the greeting")
+    match imaphost.greet(t, var s)
+        Ok(g)  => test.assert_eq(g.status, imapresp.IMAP_ST_OK)
+        Err(m) => test.fail(m)
+    test.assert_eq(s.state, imapsession.IMAP_STATE_NOT_AUTH)
+    test.case("LOGIN: the run carries its tag, status and responses")
+    match imaphost.exec(t, var s, imapcmd.login("alice", "secret"))
+        Ok(r)  =>
+            test.assert_eq(r.tag, "A0001")
+            test.assert_eq(r.status, imapresp.IMAP_ST_OK)
+            test.assert_eq(r.text, "LOGIN completed")
+            test.assert(not r.continued)
+            test.assert_eq(list.len(r.responses), 1)
+        Err(m) => test.fail(m)
+    test.case("SELECT: the untagged data come back in the run, the code with the answer")
+    match imaphost.exec(t, var s, imapcmd.select("INBOX"))
+        Ok(r)  =>
+            test.assert_eq(list.len(r.responses), 3)
+            test.assert(r.has_code)
+            test.assert_eq(r.code.name, "READ-WRITE")
+            test.assert_eq(r.responses[0].num, 172)
+        Err(m) => test.fail(m)
+    test.assert_eq(s.state, imapsession.IMAP_STATE_SELECTED)
+    test.assert_eq(log(), "A0001 LOGIN alice secret\r\nA0002 SELECT INBOX\r\n")
+
+@test
+fn test_a_synchronising_literal_goes_in_two_sends() [io, mutate]
+    rewind(["* OK ready\r\n", "+ Ready for literal data\r\n", "A0001 OK done\r\n"])
+    let t = Tape { open: true }
+    var s = imapsession.new_session()
+    let _ = imaphost.greet(t, var s)
+    match imaphost.exec(t, var s, imapcmd.login("alice", "a\nb"))
+        Ok(r)  => test.assert_eq(r.status, imapresp.IMAP_ST_OK)
+        Err(m) => test.fail(m)
+    test.assert_eq(list.len(sent), 2)
+    test.assert_eq(sent[0], "A0001 LOGIN alice {3}\r\n")
+    test.assert_eq(sent[1], "a\nb\r\n")
+
+@test
+fn test_authenticate_stops_at_the_challenge() [io, mutate]
+    rewind(["* OK ready\r\n", "+ \r\n", "A0001 OK Authenticated\r\n"])
+    let t = Tape { open: true }
+    var s = imapsession.new_session()
+    let _ = imaphost.greet(t, var s)
+    match imaphost.exec(t, var s, imapcmd.authenticate("PLAIN", ""))
+        Ok(r)  =>
+            test.assert(r.continued)
+            test.assert_eq(r.status, imapresp.IMAP_ST_NONE)
+            test.assert_eq(r.text, "")
+        Err(m) => test.fail(m)
+    test.case("the caller answers and reads on")
+    test.assert(imaphost.send_raw(t, imapsession.auth_response("AGFsaWNlAHNlY3JldA==")))
+    match imaphost.wait_for(t, var s, "A0001")
+        Ok(r)  =>
+            test.assert_eq(r.status, imapresp.IMAP_ST_OK)
+            test.assert(not r.continued)
+        Err(m) => test.fail(m)
+    test.assert_eq(s.state, imapsession.IMAP_STATE_AUTH)
+    test.assert_eq(log(), "A0001 AUTHENTICATE PLAIN\r\nAGFsaWNlAHNlY3JldA==\r\n")
+
+@test
+fn test_idle_through_the_loop() [io, mutate]
+    rewind(["* OK ready\r\n", "A0001 OK done\r\n", "A0002 OK done\r\n", "+ idling\r\n",
+            "* 4 EXISTS\r\n", "A0003 OK IDLE terminated\r\n"])
+    let t = Tape { open: true }
+    var s = imapsession.new_session()
+    let _ = imaphost.greet(t, var s)
+    let _ = imaphost.exec(t, var s, imapcmd.login("a", "b"))
+    let _ = imaphost.exec(t, var s, imapcmd.select("INBOX"))
+    match imaphost.exec(t, var s, imapcmd.idle())
+        Ok(r)  => test.assert(r.continued)
+        Err(m) => test.fail(m)
+    test.assert(imaphost.send_raw(t, imapsession.finish_idle(s)))
+    match imaphost.wait_for(t, var s, "A0003")
+        Ok(r)  =>
+            test.assert_eq(r.status, imapresp.IMAP_ST_OK)
+            test.assert_eq(r.responses[0].num, 4)
+        Err(m) => test.fail(m)
+    test.assert(str.ends_with(log(), "A0003 IDLE\r\nDONE\r\n"))
+
+@test
+fn test_failures_of_the_transport_and_of_the_session() [io, mutate]
+    test.case("the connection closes before the greeting")
+    rewind([])
+    let t = Tape { open: true }
+    var s = imapsession.new_session()
+    match imaphost.greet(t, var s)
+        Ok(_)  => test.fail("no greeting")
+        Err(m) => test.assert_eq(m, "the connection closed before the greeting")
+    test.case("the connection closes before the answer")
+    rewind(["* OK ready\r\n"])
+    var s2 = imapsession.new_session()
+    let _ = imaphost.greet(t, var s2)
+    match imaphost.exec(t, var s2, imapcmd.noop())
+        Ok(_)  => test.fail("no answer")
+        Err(m) => test.assert_eq(m, "the connection closed before the answer to A0001")
+    test.case("the transport cannot send")
+    rewind(["* OK ready\r\n"])
+    var s3 = imapsession.new_session()
+    let _ = imaphost.greet(t, var s3)
+    broken = true
+    match imaphost.exec(t, var s3, imapcmd.noop())
+        Ok(_)  => test.fail("sent")
+        Err(m) => test.assert_eq(m, "the transport could not send")
+    test.case("the session refuses the command")
+    rewind(["* OK ready\r\n"])
+    var s4 = imapsession.new_session()
+    let _ = imaphost.greet(t, var s4)
+    match imaphost.exec(t, var s4, imapcmd.close())
+        Ok(_)  => test.fail("sent")
+        Err(m) => test.assert_eq(m, "CLOSE is not allowed in the not authenticated state")
+    test.case("the greeting arrives in two reads")
+    rewind(["* OK rea", "dy\r\n"])
+    var s5 = imapsession.new_session()
+    match imaphost.greet(t, var s5)
+        Ok(g)  => test.assert_eq(g.text, "ready")
+        Err(m) => test.fail(m)

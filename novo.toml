@@ -1,0 +1,41 @@
+[package]
+name        = "imap-nv"
+version     = "0.1.0"
+description = "IMAP4rev2 for novo-lang, RFC 9051: the client side as a step a caller drives over bytes the caller moves: commands with tags, quoting and literals (LITERAL+ included), a response parser for tagged and untagged responses, response codes, LIST (extended form of RFC 5258), STATUS, FETCH with the ENVELOPE and BODYSTRUCTURE grammar, SEARCH and ESEARCH, sequence sets, IDLE, the mailbox name in UTF-8 or modified UTF-7, and a driver generic over the transport. No sockets and no TLS."
+license     = "Apache-2.0"
+stability   = "experimental"
+
+# `core`, with one host module named below.
+#
+# The protocol is lines of text with a grammar over them, and a state
+# machine of which command may be sent when.  Nothing in that grammar
+# needs the machine: a session takes the bytes the caller received and
+# answers the bytes the caller is to send, and none of it declares an
+# effect.  The values are strings and lists, so the package allocates and
+# makes no claim for the embedded tier.
+layer       = "core"
+
+# `imaphost` is the one module that drives a transport: the functions are
+# generic over `ImapTransport[e]` and cost what the caller's transport
+# costs, and the module is named here so that its `[e]` is measured against
+# the host budget.  tls-nv, or `std.net`, is the caller's.
+host_modules = ["imaphost"]
+
+category    = "networking"
+tags        = ["imap", "imap4rev2", "rfc9051", "email", "mailbox", "idle", "literal-plus", "sans-io"]
+repository  = "https://github.com/novolang/imap-nv"
+maintainers = ["novo-lang"]
+novo        = ">= 0.23.0"
+
+# A library: no `main`, so `novo pkg build` type-checks and
+# effect-checks every module under `src/` and writes no binary.
+
+[docs.pages]
+"README.md" = "An IMAP client as steps the caller drives, with no socket"
+
+[dependencies]
+# None.  A message body arrives as a literal inside a FETCH response and is
+# handed to the caller as the text it is; mail-nv reads it as a message and
+# base64-nv decodes what it carries.  The modified UTF-7 of a mailbox name is
+# written here, because its base64 uses a comma for the slash and is
+# its own small alphabet.

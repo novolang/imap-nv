@@ -1,0 +1,328 @@
+// imapcmd.nv — the commands of RFC 9051 section 6 as values, and their
+// serialisation with a tag, quoting and literals.
+//
+// A COMMAND is a name and a list of items.  An item is verbatim text, a value
+// that has to be sent as an atom, a quoted string or a literal, a mailbox
+// name that has first to be put in the form the session speaks (UTF-8 or
+// modified UTF-7), or a literal the caller wants sent as a literal whatever
+// it holds (the message of an `APPEND`).  The builders here write the
+// commands of the list in RFC 9051 section 6, the `UID` forms of FETCH,
+// STORE, COPY, MOVE, SEARCH and EXPUNGE, IDLE (RFC 2177), MOVE (RFC 6851),
+// ENABLE (RFC 5161), the extended LIST (RFC 5258) and NAMESPACE (RFC 2342).
+//
+// `encode` turns a command into the bytes to send: the tag, the name, the
+// arguments, and CR LF.  A string argument that is an atom goes as an atom;
+// one that can be quoted goes quoted; any other goes as a literal.  A literal
+// is `{n}` CR LF and n bytes, and the server must say `+` before the bytes
+// go (RFC 9051 section 4.3), so the output is cut into chunks and a chunk
+// after a synchronising literal is marked to wait.  A server that announces
+// LITERAL+ (RFC 7888) takes `{n+}` and the bytes at once, and then there is
+// one chunk; LITERAL- allows that for a literal of 4096 bytes or fewer.
+//
+// NOT HERE.  STARTTLS and COMPRESS change the transport and are the caller's;
+// AUTHENTICATE carries the bytes of a SASL mechanism (`imapsession` hands the
+// server's challenge to the caller and takes the answer back) and implements
+// none.
+
+use imapmbox
+use imapseq
+use imapwire
+
+// An item that is sent as it is.
+pub const IT_RAW = 0
+// An item that is a string: atom, quoted string or literal.
+pub const IT_ASTRING = 1
+// An item that is a mailbox name, put in the session's form first.
+pub const IT_MAILBOX = 2
+// An item that is always a literal.
+pub const IT_LITERAL = 3
+
+// One piece of a command.
+pub struct ImapItem
+    // `IT_RAW`, `IT_ASTRING`, `IT_MAILBOX` or `IT_LITERAL`.
+    kind: Int
+    // The text.
+    text: Str
+
+// A command: its name, for the state machine, and its items.
+pub struct ImapCommand
+    // The command word in upper case: `LOGIN`, `UID FETCH`.
+    name: Str
+    // The items after the tag, in order.
+    items: [ImapItem]
+
+// A command encoded: the chunks to send, and whether each waits for a `+`
+// before it is sent.
+pub struct ImapWire
+    // The bytes, in chunks.
+    chunks: [Str]
+    // For each chunk, whether the server's continuation must come before it.
+    waits: [Bool]
+
+fn raw(text: Str) -> ImapItem
+    ImapItem { kind: IT_RAW, text: text }
+
+fn astring(text: Str) -> ImapItem
+    ImapItem { kind: IT_ASTRING, text: text }
+
+fn mailbox_item(text: Str) -> ImapItem
+    ImapItem { kind: IT_MAILBOX, text: text }
+
+// A command with the given name and items.
+fn cmd(name: Str, items: [ImapItem]) -> ImapCommand
+    ImapCommand { name: name, items: items }
+
+// A command that is a word and nothing else.
+fn word(name: Str) -> ImapCommand
+    cmd(name, [raw(name)])
+
+// The parenthesised list of strings, as raw text: `(a b c)`.
+fn paren(xs: [Str]) -> Str
+    "(" + str.join(xs, " ") + ")"
+
+// `CAPABILITY`.
+pub fn capability() -> ImapCommand
+    word("CAPABILITY")
+
+// `NOOP`.
+pub fn noop() -> ImapCommand
+    word("NOOP")
+
+// `LOGOUT`.
+pub fn logout() -> ImapCommand
+    word("LOGOUT")
+
+// `CHECK`: kept for IMAP4rev1 servers; RFC 9051 removed it.
+pub fn check() -> ImapCommand
+    word("CHECK")
+
+// `CLOSE`.
+pub fn close() -> ImapCommand
+    word("CLOSE")
+
+// `UNSELECT` (RFC 3691, in RFC 9051).
+pub fn unselect() -> ImapCommand
+    word("UNSELECT")
+
+// `EXPUNGE`.
+pub fn expunge() -> ImapCommand
+    word("EXPUNGE")
+
+// `UID EXPUNGE <set>` (RFC 4315, in RFC 9051).
+pub fn uid_expunge(set: [imapseq.ImapRange]) -> ImapCommand
+    cmd("UID EXPUNGE", [raw("UID EXPUNGE " + imapseq.text(set))])
+
+// `NAMESPACE` (RFC 2342, in RFC 9051).
+pub fn namespace() -> ImapCommand
+    word("NAMESPACE")
+
+// `IDLE` (RFC 2177, in RFC 9051).  The server answers `+ idling`, then sends
+// untagged data until the client sends `DONE`.
+pub fn idle() -> ImapCommand
+    word("IDLE")
+
+// `LOGIN <user> <password>`.  Both are strings and go quoted or as literals.
+pub fn login(user: Str, password: Str) -> ImapCommand
+    cmd("LOGIN", [raw("LOGIN "), astring(user), raw(" "), astring(password)])
+
+// `AUTHENTICATE <mechanism> [<initial response>]`.
+//
+// The mechanism's bytes are the caller's: `initial` is the base64 of the
+// first client message for a server that offers SASL-IR (RFC 4959), or "" to
+// wait for the server's empty challenge.
+pub fn authenticate(mechanism: Str, initial: Str) -> ImapCommand
+    if initial == ""
+        return cmd("AUTHENTICATE", [raw("AUTHENTICATE " + mechanism)])
+    cmd("AUTHENTICATE", [raw("AUTHENTICATE " + mechanism + " " + initial)])
+
+// `ENABLE <capability> ...` (RFC 5161, in RFC 9051).
+pub fn enable(caps: [Str]) -> ImapCommand
+    cmd("ENABLE", [raw("ENABLE " + str.join(caps, " "))])
+
+// `SELECT <mailbox>`.
+pub fn select(name: Str) -> ImapCommand
+    cmd("SELECT", [raw("SELECT "), mailbox_item(name)])
+
+// `EXAMINE <mailbox>`: select it read-only.
+pub fn examine(name: Str) -> ImapCommand
+    cmd("EXAMINE", [raw("EXAMINE "), mailbox_item(name)])
+
+// `CREATE <mailbox>`.
+pub fn create(name: Str) -> ImapCommand
+    cmd("CREATE", [raw("CREATE "), mailbox_item(name)])
+
+// `DELETE <mailbox>`.
+pub fn delete(name: Str) -> ImapCommand
+    cmd("DELETE", [raw("DELETE "), mailbox_item(name)])
+
+// `RENAME <from> <to>`.
+pub fn rename(from: Str, to: Str) -> ImapCommand
+    cmd("RENAME", [raw("RENAME "), mailbox_item(from), raw(" "), mailbox_item(to)])
+
+// `SUBSCRIBE <mailbox>`.
+pub fn subscribe(name: Str) -> ImapCommand
+    cmd("SUBSCRIBE", [raw("SUBSCRIBE "), mailbox_item(name)])
+
+// `UNSUBSCRIBE <mailbox>`.
+pub fn unsubscribe(name: Str) -> ImapCommand
+    cmd("UNSUBSCRIBE", [raw("UNSUBSCRIBE "), mailbox_item(name)])
+
+// `LIST <reference> <pattern>`.  The pattern's `*` and `%` stay wildcards:
+// the pattern is sent as a quoted string, not as an atom.
+pub fn list(reference: Str, pattern: Str) -> ImapCommand
+    cmd("LIST", [raw("LIST "), mailbox_item(reference), raw(" "), mailbox_item(pattern)])
+
+// The extended `LIST` of RFC 5258:
+// `LIST (<selection>) <reference> (<patterns>) RETURN (<returns>)`.
+//
+// `selection` options such as "SUBSCRIBED" and "REMOTE" and `returns` such as
+// "CHILDREN" and "STATUS (MESSAGES)" are sent as written; an empty selection
+// or an empty return list leaves that part out.
+pub fn list_extended(selection: [Str], reference: Str, patterns: [Str],
+                     returns: [Str]) -> ImapCommand
+    var items: [ImapItem] = [raw("LIST ")]
+    if list.len(selection) > 0
+        list.push(items, raw(paren(selection) + " "))
+    list.push(items, mailbox_item(reference))
+    list.push(items, raw(" "))
+    if list.len(patterns) == 1
+        list.push(items, mailbox_item(patterns[0]))
+    else
+        list.push(items, raw("("))
+        for k in 0..list.len(patterns)
+            if k > 0
+                list.push(items, raw(" "))
+            list.push(items, mailbox_item(patterns[k]))
+        list.push(items, raw(")"))
+    if list.len(returns) > 0
+        list.push(items, raw(" RETURN " + paren(returns)))
+    cmd("LIST", items)
+
+// `STATUS <mailbox> (<items>)`, with items such as MESSAGES, UIDNEXT,
+// UIDVALIDITY, UNSEEN, SIZE.
+pub fn status(name: Str, items: [Str]) -> ImapCommand
+    cmd("STATUS", [raw("STATUS "), mailbox_item(name), raw(" " + paren(items))])
+
+// `APPEND <mailbox> [(<flags>)] ["<date-time>"] <message>`.  The message is a
+// literal.  `date` is `dd-Mon-yyyy hh:mm:ss +zzzz`, or "" for none.
+pub fn append(name: Str, flags: [Str], date: Str, message: Str) -> ImapCommand
+    var items: [ImapItem] = [raw("APPEND "), mailbox_item(name)]
+    if list.len(flags) > 0
+        list.push(items, raw(" " + paren(flags)))
+    if date != ""
+        list.push(items, raw(" " + imapwire.quote(date)))
+    list.push(items, raw(" "))
+    list.push(items, ImapItem { kind: IT_LITERAL, text: message })
+    cmd("APPEND", items)
+
+// `SEARCH <criteria>`.  The criteria are sent as written, so the caller quotes
+// the strings in them (`imapwire.quote`).  `RETURN (...)` of RFC 4731 goes in
+// the criteria.
+pub fn search(criteria: Str) -> ImapCommand
+    cmd("SEARCH", [raw("SEARCH " + criteria)])
+
+// `UID SEARCH <criteria>`.
+pub fn uid_search(criteria: Str) -> ImapCommand
+    cmd("UID SEARCH", [raw("UID SEARCH " + criteria)])
+
+// `FETCH <set> <items>`, with items as written: `(UID FLAGS)`, `ALL`,
+// `BODY.PEEK[HEADER]`.
+pub fn fetch(set: [imapseq.ImapRange], items: Str) -> ImapCommand
+    cmd("FETCH", [raw("FETCH " + imapseq.text(set) + " " + items)])
+
+// `UID FETCH <set> <items>`.
+pub fn uid_fetch(set: [imapseq.ImapRange], items: Str) -> ImapCommand
+    cmd("UID FETCH", [raw("UID FETCH " + imapseq.text(set) + " " + items)])
+
+// `STORE <set> <mode> (<flags>)`: `mode` is "FLAGS", "+FLAGS" or "-FLAGS",
+// with ".SILENT" after it for no untagged FETCH answer.
+pub fn store(set: [imapseq.ImapRange], mode: Str, flags: [Str]) -> ImapCommand
+    cmd("STORE", [raw("STORE " + imapseq.text(set) + " " + mode + " " + paren(flags))])
+
+// `UID STORE <set> <mode> (<flags>)`.
+pub fn uid_store(set: [imapseq.ImapRange], mode: Str, flags: [Str]) -> ImapCommand
+    cmd("UID STORE", [raw("UID STORE " + imapseq.text(set) + " " + mode + " " + paren(flags))])
+
+// `COPY <set> <mailbox>`.
+pub fn copy(set: [imapseq.ImapRange], name: Str) -> ImapCommand
+    cmd("COPY", [raw("COPY " + imapseq.text(set) + " "), mailbox_item(name)])
+
+// `UID COPY <set> <mailbox>`.
+pub fn uid_copy(set: [imapseq.ImapRange], name: Str) -> ImapCommand
+    cmd("UID COPY", [raw("UID COPY " + imapseq.text(set) + " "), mailbox_item(name)])
+
+// `MOVE <set> <mailbox>` (RFC 6851, in RFC 9051).
+pub fn move(set: [imapseq.ImapRange], name: Str) -> ImapCommand
+    cmd("MOVE", [raw("MOVE " + imapseq.text(set) + " "), mailbox_item(name)])
+
+// `UID MOVE <set> <mailbox>`.
+pub fn uid_move(set: [imapseq.ImapRange], name: Str) -> ImapCommand
+    cmd("UID MOVE", [raw("UID MOVE " + imapseq.text(set) + " "), mailbox_item(name)])
+
+// The text of one string argument as it is sent, and whether it is a
+// literal that needs the chunk after it to wait.  `nonsync_max` is the longest
+// literal the server takes without a continuation: 0 for none.
+fn string_text(v: Str, utf8: Bool) -> Str
+    if v == ""
+        return "\"\""
+    if imapwire.is_atom(v)
+        return v
+    if imapwire.quotable(v, utf8)
+        return imapwire.quote(v)
+    ""
+
+// The bytes of a command for the wire.
+//
+// `tag` is the command's tag; `utf8` says whether the session has enabled
+// UTF-8 (so mailbox names are UTF-8 and quoted strings may hold it);
+// `nonsync_max` is the longest literal sent as `{n+}` with no wait for the
+// server (0 when the server has neither LITERAL+ nor LITERAL-, 4096 for
+// LITERAL-, a large number for LITERAL+).  The error is a sentence for a
+// mailbox name that is not valid UTF-8.
+//
+// ```novo
+// use imapcmd
+//
+// fn main() [io]
+//     match imapcmd.encode(imapcmd.login("alice", "p w"), "A001", false, 0)
+//         Ok(w) => print(w.chunks[0])   // A001 LOGIN alice "p w"
+//         Err(m) => println(m)
+// ```
+pub fn encode(c: ImapCommand, tag: Str, utf8: Bool, nonsync_max: Int) -> Result<ImapWire, Str>
+    var chunks: [Str] = []
+    var waits: [Bool] = []
+    var cur = tag + " "
+    var wait = false
+    for it in c.items
+        var v = it.text
+        if it.kind == IT_MAILBOX
+            match imapmbox.encode(it.text, utf8)
+                None    =>
+                    return Err("the mailbox name is not valid UTF-8")
+                Some(e) =>
+                    v = e
+        if it.kind == IT_RAW
+            cur = cur + it.text
+        else
+            var s = ""
+            if it.kind != IT_LITERAL
+                s = string_text(v, utf8)
+            if s != ""
+                cur = cur + s
+            else
+                let n = str.len(v)
+                if n <= nonsync_max
+                    cur = cur + "{" + str.from_int(n) + "+}\r\n" + v
+                else
+                    cur = cur + "{" + str.from_int(n) + "}\r\n"
+                    list.push(chunks, cur)
+                    list.push(waits, wait)
+                    cur = v
+                    wait = true
+    list.push(chunks, cur + "\r\n")
+    list.push(waits, wait)
+    Ok(ImapWire { chunks: chunks, waits: waits })
+
+// The bytes that end an IDLE: `DONE` and CR LF.
+pub fn done() -> Str
+    "DONE\r\n"

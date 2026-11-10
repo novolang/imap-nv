@@ -1,0 +1,318 @@
+// imapwire.nv — the lexical layer of IMAP4rev2, RFC 9051 sections 4 and 9:
+// atoms, numbers, NIL, quoted strings, literals and parenthesised lists, read
+// into one tree, and the framing that finds where a response ends.
+//
+// WHAT A RESPONSE IS ON THE WIRE.  A line ends in CR LF.  A line that ends in
+// `{n}` is followed by exactly n bytes, the literal, and then the line goes
+// on: `* 1 FETCH (BODY[] {5}\r\nhello UID 7)\r\n` is one response with a
+// literal in the middle.  `frame_len` finds the end of the first complete
+// response in a buffer, counting the literals, so a reader can cut a stream
+// into responses before it parses any of them.
+//
+// THE TREE.  `read_value` reads one value: a number, `NIL`, an atom (a flag
+// such as `\Seen`, a name such as `UIDVALIDITY`, the item `BODY[HEADER.FIELDS
+// (FROM TO)]<0>`, whose brackets are kept in the atom), a string (quoted or
+// literal, unescaped, and the same to the reader) or a list of values.  The
+// grammar of what the values mean is `imapresp`'s.
+//
+// Strings and literals are `Str`, which carries any byte, so a message body
+// with 8-bit text or a NUL in it passes through as the bytes it is.
+
+// A value of the grammar.
+pub enum ImapVal
+    // `NIL`.
+    INil
+    // An atom, a flag or an item name, as written.
+    IAtom(text: Str)
+    // A quoted string or a literal, with its escapes removed.
+    IStr(text: Str)
+    // A number: digits only.
+    INum(n: Int)
+    // A parenthesised list.
+    IList(items: [ImapVal])
+
+// A place in a text being read.
+pub struct ImapCur
+    // The text.
+    text: Str
+    // The index of the next byte.
+    var pos: Int
+    // True once the text broke the grammar; the values read after are NIL.
+    var fault: Bool
+
+// A cursor at the start of a text.
+pub fn cursor(text: Str) -> ImapCur
+    ImapCur { text: text, pos: 0, fault: false }
+
+// The byte at the cursor, or -1 at the end.
+pub fn peek(var c: ImapCur) -> Int
+    if c.pos >= str.len(c.text)
+        return -1
+    str.byte_at_or(c.text, c.pos, 0)
+
+// Whether the cursor is at the end.
+pub fn at_end(var c: ImapCur) -> Bool
+    c.pos >= str.len(c.text)
+
+// Move past one space, if there is one.  Answers whether there was.
+pub fn skip_space(var c: ImapCur) -> Bool
+    if peek(var c) == ' '
+        c.pos = c.pos + 1
+        return true
+    false
+
+// Whether a byte can be inside an atom as this reader takes it: any printable
+// byte except space, parentheses, a double quote, a brace and a control byte.
+// The backslash and the star are allowed because flags and sequence sets
+// carry them.
+pub fn atom_byte(b: Int) -> Bool
+    b > 0x20 and b != 0x7F and b != '(' and b != ')' and b != '{' and b != '"' and b != ']'
+        and b < 0x80
+
+// Whether a string is an atom as a client sends one (RFC 9051 `atom`): one
+// or more bytes of `ATOM-CHAR`, which is the atom byte without `\`, `%`, `*`,
+// `]` and the brackets' neighbours that make it a list wildcard.
+pub fn is_atom(s: Str) -> Bool
+    let n = str.len(s)
+    var ok = n > 0
+    for i in 0..n
+        let b = str.byte_at_or(s, i, 0)
+        if not atom_byte(b) or b == '\\' or b == '%' or b == '*'
+            ok = false
+    ok
+
+// The quoted form of a string: in double quotes, with `"` and `\` escaped.
+//
+// ```novo
+// use imapwire
+//
+// fn main() [io]
+//     println(imapwire.quote("a \"b\" \\c"))   // "a \"b\" \\c"
+// ```
+pub fn quote(s: Str) -> Str
+    "\"" + str.replace(str.replace(s, "\\", "\\\\"), "\"", "\\\"") + "\""
+
+// Whether a string can be sent as a quoted string: no CR, LF or NUL, and no
+// byte above 127 unless `utf8` says the server takes UTF-8.
+pub fn quotable(s: Str, utf8: Bool) -> Bool
+    var ok = true
+    for i in 0..str.len(s)
+        let b = str.byte_at_or(s, i, 0)
+        if b == 0 or b == 10 or b == 13 or b > 127 and not utf8
+            ok = false
+    ok
+
+// The digits at `from` up to the first byte that is not one, as a number, or
+// -1 when there are none or more than 18.
+fn number_at(s: Str, from: Int, to: Int) -> Int
+    if to <= from or to - from > 18
+        return -1
+    var v = 0
+    for i in from..to
+        let b = str.byte_at_or(s, i, 0)
+        if b < '0' or b > '9'
+            return -1
+        v = v * 10 + (b - 48)
+    v
+
+// The length of the literal a line announces at its end, `{12}` or `{12+}`,
+// or -1 when it announces none.
+pub fn literal_len(line: Str) -> Int
+    let n = str.len(line)
+    if n < 3 or str.byte_at_or(line, n - 1, 0) != '}'
+        return -1
+    var open = n - 2
+    while open >= 0 and str.byte_at_or(line, open, 0) != '{'
+        open = open - 1
+    if open < 0
+        return -1
+    var to = n - 1
+    if str.byte_at_or(line, n - 2, 0) == '+'
+        to = n - 2
+    number_at(line, open + 1, to)
+
+// The length in bytes of the first complete response in a buffer, CR LF and
+// the literals included, or -1 when the buffer does not hold one yet.
+//
+// ```novo
+// use imapwire
+//
+// fn main() [io]
+//     println("${imapwire.frame_len("* 1 EXISTS\r\n* 2 RECENT\r\n")} ${imapwire.frame_len("* 1 FETCH (BODY[] {5}\r\nhel")}")   // 12 -1
+// ```
+pub fn frame_len(buf: Str) -> Int
+    var seg = 0
+    for _i in 0..str.len(buf) + 1
+        match str.index_from(buf, "\r\n", seg)
+            None    =>
+                return -1
+            Some(e) =>
+                let n = literal_len(str.slice(buf, seg, e))
+                if n < 0
+                    return e + 2
+                seg = e + 2 + n
+                if seg > str.len(buf)
+                    return -1
+    // cov: skip — the loop returns on every pass that moves, so this line is never reached
+    -1
+
+// A fault: set `fault` and answer NIL.
+fn fail(var c: ImapCur) -> ImapVal
+    c.fault = true
+    INil
+
+// Read one value at the cursor.  A fault sets `fault` and answers NIL.
+//
+// ```novo
+// use imapwire
+//
+// fn main() [io]
+//     var c = imapwire.cursor("(\\Seen \"a b\" 42 NIL)")
+//     match imapwire.read_value(var c)
+//         imapwire.IList(items) => println("${list.len(items)}")   // 4
+//         _ => println("not a list")
+// ```
+pub fn read_value(var c: ImapCur) -> ImapVal
+    let b = peek(var c)
+    if b == '('
+        c.pos = c.pos + 1
+        var items: [ImapVal] = []
+        for _i in 0..str.len(c.text) + 1
+            if peek(var c) == ')'
+                c.pos = c.pos + 1
+                return IList(items)
+            if peek(var c) < 0 or c.fault
+                return fail(var c)
+            if list.len(items) > 0 and not skip_space(var c)
+                return fail(var c)
+            list.push(items, read_value(var c))
+        // cov: skip — the loop returns on every pass that moves, so this line is never reached
+        return fail(var c)
+    if b == '"'
+        return read_quoted(var c)
+    if b == '{'
+        return read_literal(var c)
+    read_atom(var c)
+
+// A quoted string at the cursor, unescaped.
+fn read_quoted(var c: ImapCur) -> ImapVal
+    c.pos = c.pos + 1
+    var out: [Str] = []
+    for _i in 0..str.len(c.text) + 1
+        let b = peek(var c)
+        if b < 0 or b == 13 or b == 10
+            return fail(var c)
+        if b == '"'
+            c.pos = c.pos + 1
+            return IStr(str.join(out, ""))
+        if b == '\\'
+            let e = str.byte_at_or(c.text, c.pos + 1, 0)
+            if e != '"' and e != '\\'
+                return fail(var c)
+            list.push(out, str.slice(c.text, c.pos + 1, c.pos + 2))
+            c.pos = c.pos + 2
+        else
+            list.push(out, str.slice(c.text, c.pos, c.pos + 1))
+            c.pos = c.pos + 1
+    // cov: skip — the loop returns on every pass that moves, so this line is never reached
+    fail(var c)
+
+// A literal at the cursor: `{n}` CR LF and n bytes, or `{n+}`.
+fn read_literal(var c: ImapCur) -> ImapVal
+    match str.index_from(c.text, "}", c.pos)
+        None    => fail(var c)
+        Some(e) =>
+            var to = e
+            if str.byte_at_or(c.text, e - 1, 0) == '+'
+                to = e - 1
+            let n = number_at(c.text, c.pos + 1, to)
+            let start = e + 3
+            if n < 0 or str.slice(c.text, e + 1, e + 3) != "\r\n" or start + n > str.len(c.text)
+                return fail(var c)
+            c.pos = start + n
+            IStr(str.slice(c.text, start, start + n))
+
+// The index of the `]` that closes the `[` at `from`, skipping quoted strings
+// and nested brackets, or -1.
+fn close_bracket(text: Str, from: Int) -> Int
+    var depth = 0
+    var i = from
+    let n = str.len(text)
+    while i < n
+        let b = str.byte_at_or(text, i, 0)
+        if b == '"'
+            i = i + 1
+            while i < n and str.byte_at_or(text, i, 0) != '"'
+                if str.byte_at_or(text, i, 0) == '\\'
+                    i = i + 1
+                i = i + 1
+        elif b == '['
+            depth = depth + 1
+        elif b == ']'
+            depth = depth - 1
+            if depth == 0
+                return i
+        i = i + 1
+    -1
+
+// An atom, a number or NIL at the cursor.
+fn read_atom(var c: ImapCur) -> ImapVal
+    let start = c.pos
+    var i = c.pos
+    let n = str.len(c.text)
+    for _k in 0..n + 1
+        let b = str.byte_at_or(c.text, i, 0)
+        if i >= n
+            break
+        if b == '['
+            let e = close_bracket(c.text, i)
+            if e < 0
+                return fail(var c)
+            i = e + 1
+        elif atom_byte(b)
+            i = i + 1
+        else
+            break
+    if i == start
+        return fail(var c)
+    c.pos = i
+    let text = str.slice(c.text, start, i)
+    let num = number_at(text, 0, str.len(text))
+    if num >= 0
+        return INum(num)
+    if str.upper(text) == "NIL"
+        return INil
+    IAtom(text)
+
+// The text of a string value, or "" for another kind: an atom's text counts
+// as the string it is.
+pub fn text_of(v: ImapVal) -> Str
+    match v
+        IAtom(t) => t
+        IStr(t)  => t
+        INum(n)  => str.from_int(n)
+        _        => ""
+
+// The number a value holds, or -1.
+pub fn num_of(v: ImapVal) -> Int
+    match v
+        INum(n) => n
+        _       => -1
+
+// The items of a list value, or none for another kind.
+pub fn items_of(v: ImapVal) -> [ImapVal]
+    match v
+        IList(items) => items[:]
+        _            => []
+
+// Whether a value is NIL.
+pub fn is_nil(v: ImapVal) -> Bool
+    match v
+        INil => true
+        _    => false
+
+// Whether a value is a list.
+pub fn is_list(v: ImapVal) -> Bool
+    match v
+        IList(_) => true
+        _        => false

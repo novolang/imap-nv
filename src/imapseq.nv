@@ -1,0 +1,147 @@
+// imapseq.nv — sequence sets and UID sets, RFC 9051 section 4.1.1 and the
+// `sequence-set` of section 9.
+//
+// A set is a comma-separated list of numbers and ranges: `2`, `1:3`, `4:*`,
+// `*`.  The star is the largest number in use, which only the mailbox knows,
+// so a set holds it as `SEQ_STAR` (-1) and the functions that need a number
+// for it take the largest as an argument.  A range may be written either way
+// round, `5:2` is `2:5`; the set keeps it as written and compares by its
+// ends.  The same type is a message sequence set and a UID set: the numbers
+// mean different things and the grammar is one.
+
+// The star: the largest number in the mailbox.
+pub const SEQ_STAR = -1
+
+// One member of a set: a number when `lo == hi`, else the range from `lo`
+// to `hi`.  Either may be `SEQ_STAR`.
+pub struct ImapRange
+    // The first number written.
+    lo: Int
+    // The last number written.
+    hi: Int
+
+// A number or a star, from the text of one end of a range: None when it is
+// neither a number above zero nor `*`.
+fn end_of(s: Str) -> ?Int
+    if s == "*"
+        return Some(SEQ_STAR)
+    match str.to_int(s)
+        Some(n) =>
+            if n > 0 and str.len(s) <= 10 and not str.starts_with(s, "+")
+                return Some(n)
+            None
+        None    => None
+
+// Read a set from its text: `1:3,5,7:*`.
+//
+// None for an empty set, an empty member, a number of zero or a sign, or a
+// range with more than two ends.
+//
+// ```novo
+// use imapseq
+//
+// fn main() [io]
+//     match imapseq.parse("1:3,5,7:*")
+//         Some(set) => println("${list.len(set)} ${imapseq.text(set)}")   // 3 1:3,5,7:*
+//         None => println("none")
+// ```
+pub fn parse(text: Str) -> ?[ImapRange]
+    if text == ""
+        return None
+    var out: [ImapRange] = []
+    for part in str.split(text, ",")
+        let ends = str.split(part, ":")
+        if list.len(ends) > 2
+            return None
+        match end_of(ends[0])
+            None    =>
+                return None
+            Some(a) =>
+                if list.len(ends) == 1
+                    list.push(out, ImapRange { lo: a, hi: a })
+                else
+                    match end_of(ends[1])
+                        None    =>
+                            return None
+                        Some(b) => list.push(out, ImapRange { lo: a, hi: b })
+    Some(out)
+
+// The text of a set.
+pub fn text(set: [ImapRange]) -> Str
+    var parts: [Str] = []
+    for r in set
+        if r.lo == r.hi
+            list.push(parts, end_text(r.lo))
+        else
+            list.push(parts, end_text(r.lo) + ":" + end_text(r.hi))
+    str.join(parts, ",")
+
+// One end as text.
+fn end_text(n: Int) -> Str
+    if n == SEQ_STAR
+        return "*"
+    str.from_int(n)
+
+// A set of one number.
+pub fn single(n: Int) -> [ImapRange]
+    [ImapRange { lo: n, hi: n }]
+
+// A set of one range.
+pub fn range(lo: Int, hi: Int) -> [ImapRange]
+    [ImapRange { lo: lo, hi: hi }]
+
+// The ends of a member with the star replaced by `max` and the smaller first.
+fn ordered(r: ImapRange, max: Int) -> [Int]
+    var a = r.lo
+    var b = r.hi
+    if a == SEQ_STAR
+        a = max
+    if b == SEQ_STAR
+        b = max
+    if a > b
+        return [b, a]
+    [a, b]
+
+// Whether `n` is in the set, with `max` the largest number in the mailbox.
+pub fn contains(set: [ImapRange], n: Int, max: Int) -> Bool
+    for r in set
+        let e = ordered(r, max)
+        if n >= e[0] and n <= e[1]
+            return true
+    false
+
+// Every number in the set, in the order written, with `max` the largest
+// number in the mailbox.  A number above `max` is dropped; a number may
+// appear twice when two members overlap.
+pub fn expand(set: [ImapRange], max: Int) -> [Int]
+    var out: [Int] = []
+    for r in set
+        let e = ordered(r, max)
+        var n = e[0]
+        while n <= e[1] and n <= max
+            list.push(out, n)
+            n = n + 1
+    out
+
+// How many numbers the set names, counting an overlap twice.
+pub fn count(set: [ImapRange], max: Int) -> Int
+    list.len(expand(set, max))
+
+// A set made from numbers: consecutive runs become ranges.
+//
+// ```novo
+// use imapseq
+//
+// fn main() [io]
+//     println(imapseq.text(imapseq.from_numbers([1, 2, 3, 7, 9, 10])))   // 1:3,7,9:10
+// ```
+pub fn from_numbers(ns: [Int]) -> [ImapRange]
+    var out: [ImapRange] = []
+    var i = 0
+    while i < list.len(ns)
+        var j = i
+        while j + 1 < list.len(ns) and ns[j + 1] == ns[j] + 1
+            j = j + 1
+        list.push(out, ImapRange { lo: ns[i], hi: ns[j] })
+        i = j + 1
+    out

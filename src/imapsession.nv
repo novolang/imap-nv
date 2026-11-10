@@ -1,0 +1,344 @@
+// imapsession.nv — the client of RFC 9051 as a step a caller drives, with no
+// socket: it takes the bytes the caller received and says what to send.
+//
+// THE LOOP is three calls.  `queue` takes a command, gives it a tag and
+// stores its bytes.  `output` answers the bytes that may go to the server now.
+// `feed` takes the bytes that came from the server and answers the responses
+// in them.  The caller owns the socket and the TLS around it and the clock
+// around both; `imaphost` is a loop written over a transport for a caller
+// that wants one.
+//
+// WHAT THE SESSION KEEPS.  The state of section 3 (not authenticated,
+// authenticated, selected, logout), the tags it has sent and not yet seen
+// answered, the capabilities the server announced, whether UTF-8 is in force
+// for mailbox names, the mailbox selected, and the bytes it has not yet
+// released.  A command that does not belong to the state the session is in
+// is refused when it is queued, with the sentence naming the state: LOGIN
+// after LOGIN, FETCH with nothing selected.
+//
+// LITERALS.  A command with a synchronising literal is cut into chunks by
+// `imapcmd.encode`; `output` releases the chunk after the literal only when
+// the server's `+` has arrived, which `feed` counts and does not pass on.  A
+// server that announced LITERAL+ gets one chunk.
+//
+// AUTHENTICATE.  The command carries a mechanism's name and its initial
+// response if the caller has one.  A `+` while it is outstanding is a
+// challenge, and `feed` passes it on with its text, the base64 the server
+// sent.  The caller answers with `auth_response` (the base64 of the
+// mechanism's reply) or `auth_cancel`.  The mechanism is the caller's.
+//
+// IDLE.  After `IDLE` the server's `+` starts it, and `feed` passes the
+// continuation on and sets `idling`.  The server's untagged data arrive as
+// responses.  `finish_idle` answers the bytes `DONE` and CR LF that end it,
+// and the tagged answer to the IDLE command closes it.
+//
+// WHEN A RESPONSE CANNOT BE READ the session passes it on as an untagged
+// response named `PARSE-ERROR` with the sentence in `text`, and carries on
+// with the next one.
+
+use imapcmd
+use imapresp
+use imapwire
+
+// The state before authentication.
+pub const IMAP_STATE_NOT_AUTH = 0
+// The state after LOGIN, AUTHENTICATE or PREAUTH.
+pub const IMAP_STATE_AUTH = 1
+// The state with a mailbox selected.
+pub const IMAP_STATE_SELECTED = 2
+// The state after LOGOUT or BYE.
+pub const IMAP_STATE_LOGOUT = 3
+
+// A command sent and not yet answered.
+pub struct ImapPending
+    // Its tag.
+    tag: Str
+    // Its command word.
+    name: Str
+    // The mailbox it names, for SELECT and EXAMINE.
+    arg: Str
+
+// The state of one connection.
+pub struct ImapSession
+    // One of the `IMAP_STATE_` values.
+    var state: Int
+    // The number the next tag is made from.
+    var tag_n: Int
+    // The text before the number in a tag.
+    prefix: Str
+    // The bytes received that do not yet make a whole response.
+    var inbuf: Str
+    // The chunks queued and not yet released.
+    var outq: [Str]
+    // For each queued chunk, whether it waits for a continuation.
+    var outwait: [Bool]
+    // The continuations received that have not released a chunk.
+    var credit: Int
+    // The commands waiting for their tagged answer.
+    var pending: [ImapPending]
+    // The capabilities announced, upper-cased.
+    var caps: [Str]
+    // Whether mailbox names and quoted strings are UTF-8.
+    var utf8: Bool
+    // Whether the greeting has arrived.
+    var greeted: Bool
+    // The mailbox selected, or "".
+    var selected: Str
+    // Whether an IDLE has begun.
+    var idling: Bool
+    // Whether the last greeting or login response left the capabilities stale:
+    // a client asks again with CAPABILITY.
+    var caps_stale: Bool
+
+// A session before the greeting.
+pub fn new_session() -> ImapSession
+    ImapSession { state: IMAP_STATE_NOT_AUTH, tag_n: 0, prefix: "A", inbuf: "", outq: [],
+                  outwait: [], credit: 0, pending: [], caps: [], utf8: false, greeted: false,
+                  selected: "", idling: false, caps_stale: false }
+
+// Whether the capability list holds `name`.
+pub fn has_capability(s: ImapSession, name: Str) -> Bool
+    imapresp.has_capability(s.caps, name)
+
+// The longest literal the server takes without waiting, from its capabilities.
+fn nonsync_max(caps: [Str]) -> Int
+    if imapresp.has_capability(caps, "LITERAL+")
+        return 1099511627776
+    if imapresp.has_capability(caps, "LITERAL-")
+        return 4096
+    0
+
+// Whether a command word may be sent in a state.
+fn allowed(state: Int, name: Str) -> Bool
+    if state == IMAP_STATE_LOGOUT
+        return false
+    if name == "CAPABILITY" or name == "NOOP" or name == "LOGOUT"
+        return true
+    if name == "LOGIN" or name == "AUTHENTICATE"
+        return state == IMAP_STATE_NOT_AUTH
+    if name == "FETCH" or name == "SEARCH" or name == "STORE" or name == "COPY" or name == "MOVE"
+        or name == "EXPUNGE" or name == "CLOSE" or name == "UNSELECT" or name == "CHECK"
+        or name == "UID FETCH" or name == "UID SEARCH" or name == "UID STORE" or name == "UID COPY"
+        or name == "UID MOVE" or name == "UID EXPUNGE"
+        return state == IMAP_STATE_SELECTED
+    state != IMAP_STATE_NOT_AUTH
+
+// The name of a state, for a sentence.
+pub fn state_name(state: Int) -> Str
+    match state
+        0 => "not authenticated"
+        1 => "authenticated"
+        2 => "selected"
+        _ => "logout"
+
+// The tag the next command will have.
+pub fn next_tag(s: ImapSession) -> Str
+    s.prefix + str.pad_left(str.from_int(s.tag_n + 1), 4, "0")
+
+// Queue a command: give it a tag and store its bytes.  Answers the tag, or a
+// sentence when the command does not belong to the state, an IDLE or an
+// AUTHENTICATE is already open, or a mailbox name is not valid UTF-8.
+//
+// ```novo
+// use imapcmd
+// use imapsession
+//
+// fn main() [io]
+//     var s = imapsession.new_session()
+//     match imapsession.queue(var s, imapcmd.capability())
+//         Ok(tag) => print("${tag} ${imapsession.output(var s)}")   // A0001 A0001 CAPABILITY
+//         Err(m) => println(m)
+// ```
+pub fn queue(var s: ImapSession, c: imapcmd.ImapCommand) -> Result<Str, Str>
+    if not allowed(s.state, c.name)
+        return Err("${c.name} is not allowed in the ${state_name(s.state)} state")
+    if s.idling or has_pending(s, "IDLE")
+        return Err("${c.name} cannot be sent while IDLE is open; send DONE first")
+    if has_pending(s, "AUTHENTICATE")
+        return Err("${c.name} cannot be sent during an AUTHENTICATE exchange")
+    let tag = next_tag(s)
+    match imapcmd.encode(c, tag, s.utf8, nonsync_max(s.caps))
+        Err(m) => Err(m)
+        Ok(w)  =>
+            s.tag_n = s.tag_n + 1
+            var arg = ""
+            if c.name == "SELECT" or c.name == "EXAMINE"
+                arg = c.items[1].text
+            list.push(s.pending, ImapPending { tag: tag, name: c.name, arg: arg })
+            for k in 0..list.len(w.chunks)
+                list.push(s.outq, w.chunks[k])
+                list.push(s.outwait, w.waits[k])
+            Ok(tag)
+
+// Whether a command with this word is waiting for its answer.
+fn has_pending(s: ImapSession, name: Str) -> Bool
+    for p in s.pending
+        if p.name == name
+            return true
+    false
+
+// The number of commands waiting for a tagged answer.
+pub fn pending_count(s: ImapSession) -> Int
+    list.len(s.pending)
+
+// The bytes to send now: every queued chunk up to the first one that must
+// wait for a continuation that has not come.  "" when there is nothing.
+pub fn output(var s: ImapSession) -> Str
+    var out: [Str] = []
+    var taken = 0
+    var blocked = false
+    for k in 0..list.len(s.outq)
+        if not blocked
+            if s.outwait[k]
+                if s.credit > 0
+                    s.credit = s.credit - 1
+                    list.push(out, s.outq[k])
+                    taken = taken + 1
+                else
+                    blocked = true
+            else
+                list.push(out, s.outq[k])
+                taken = taken + 1
+    var rest: [Str] = []
+    var rest_wait: [Bool] = []
+    for k in taken..list.len(s.outq)
+        list.push(rest, s.outq[k])
+        list.push(rest_wait, s.outwait[k])
+    s.outq = rest
+    s.outwait = rest_wait
+    str.join(out, "")
+
+// Whether anything is queued and not released.
+pub fn has_output(s: ImapSession) -> Bool
+    list.len(s.outq) > 0
+
+// The bytes that end an IDLE.  Send them, and the tagged answer closes it.
+pub fn finish_idle(s: ImapSession) -> Str
+    imapcmd.done()
+
+// The bytes for the client's answer to a challenge: the base64 the mechanism
+// produced, and CR LF.
+pub fn auth_response(b64: Str) -> Str
+    b64 + "\r\n"
+
+// The bytes that cancel an authentication exchange: `*` and CR LF.
+pub fn auth_cancel() -> Str
+    "*\r\n"
+
+// Take the capabilities of a response into the session.
+fn learn(var s: ImapSession, r: imapresp.ImapResponse)
+    let caps = imapresp.capabilities(r)
+    if list.len(caps) > 0
+        s.caps = caps[:]
+        s.caps_stale = false
+        if imapresp.has_capability(caps, "IMAP4REV2") and not imapresp.has_capability(caps, "IMAP4REV1")
+            s.utf8 = true
+    for e in imapresp.enabled(r)
+        if e == "UTF8=ACCEPT" or e == "IMAP4REV2"
+            s.utf8 = true
+
+// The pending command with this tag, as an index, or -1.
+fn pending_index(s: ImapSession, tag: Str) -> Int
+    for k in 0..list.len(s.pending)
+        if s.pending[k].tag == tag
+            return k
+    -1
+
+// Apply the end of a command to the session's state.
+fn finish(var s: ImapSession, p: ImapPending, status: Int)
+    let ok = status == imapresp.IMAP_ST_OK
+    if p.name == "LOGIN" or p.name == "AUTHENTICATE"
+        if ok
+            s.state = IMAP_STATE_AUTH
+            s.caps_stale = true
+    elif p.name == "SELECT" or p.name == "EXAMINE"
+        if ok
+            s.state = IMAP_STATE_SELECTED
+            s.selected = p.arg
+        elif s.state == IMAP_STATE_SELECTED
+            s.state = IMAP_STATE_AUTH
+            s.selected = ""
+    elif p.name == "CLOSE" or p.name == "UNSELECT"
+        if ok
+            s.state = IMAP_STATE_AUTH
+            s.selected = ""
+    elif p.name == "LOGOUT"
+        s.state = IMAP_STATE_LOGOUT
+    elif p.name == "IDLE"
+        s.idling = false
+
+// Take the bytes that came from the server and answer the responses in them,
+// in order.
+//
+// A continuation that releases a queued literal is counted and not passed on.
+// Everything else is passed on after the session has taken what it needs from
+// it: the greeting, the capabilities, the end of a command.
+//
+// ```novo
+// use imapsession
+//
+// fn main() [io]
+//     var s = imapsession.new_session()
+//     let rs = imapsession.feed(var s, "* OK [CAPABILITY IMAP4rev2 STARTTLS] ready\r\n")
+//     println("${list.len(rs)} ${s.state} ${s.greeted}")   // 1 0 true
+// ```
+pub fn feed(var s: ImapSession, data: Str) -> [imapresp.ImapResponse]
+    s.inbuf = s.inbuf + data
+    var out: [imapresp.ImapResponse] = []
+    for _i in 0..str.len(s.inbuf) + 1
+        let n = imapwire.frame_len(s.inbuf)
+        if n < 0
+            return out
+        let text = str.slice(s.inbuf, 0, n)
+        s.inbuf = str.slice(s.inbuf, n, str.len(s.inbuf))
+        match imapresp.parse_response(text)
+            Err(m) =>
+                list.push(out, imapresp.ImapResponse { kind: imapresp.IMAP_UNTAGGED, tag: "",
+                                                       status: imapresp.IMAP_ST_NONE, has_code: false,
+                                                       code: imapresp.ImapCode { name: "", args: [], text: "" },
+                                                       text: m, name: "PARSE-ERROR", num: -1, vals: [] })
+            Ok(r)  =>
+                if take(var s, r)
+                    list.push(out, r)
+    // cov: skip — the loop returns when no whole response is left, so this line is never reached
+    out
+
+// Apply one response to the session.  Answers whether it is to be passed on.
+fn take(var s: ImapSession, r: imapresp.ImapResponse) -> Bool
+    if r.kind == imapresp.IMAP_CONT
+        if has_pending(s, "AUTHENTICATE")
+            return true
+        if has_pending(s, "IDLE") and not s.idling
+            s.idling = true
+            return true
+        for w in s.outwait
+            if w
+                s.credit = s.credit + 1
+                return false
+        return true
+    if r.kind == imapresp.IMAP_UNTAGGED
+        learn(var s, r)
+        if r.status != imapresp.IMAP_ST_NONE and not s.greeted
+            s.greeted = true
+            if r.status == imapresp.IMAP_ST_OK
+                s.state = IMAP_STATE_NOT_AUTH
+            elif r.status == imapresp.IMAP_ST_PREAUTH
+                s.state = IMAP_STATE_AUTH
+            elif r.status == imapresp.IMAP_ST_BYE
+                s.state = IMAP_STATE_LOGOUT
+        elif r.status == imapresp.IMAP_ST_BYE
+            s.state = IMAP_STATE_LOGOUT
+        return true
+    learn(var s, r)
+    let k = pending_index(s, r.tag)
+    if k >= 0
+        let p = s.pending[k]
+        var rest: [ImapPending] = []
+        for j in 0..list.len(s.pending)
+            if j != k
+                list.push(rest, s.pending[j])
+        s.pending = rest
+        finish(var s, p, r.status)
+        if list.len(imapresp.capabilities(r)) > 0
+            s.caps_stale = false
+    true
