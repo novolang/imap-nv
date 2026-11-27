@@ -49,22 +49,25 @@ use imapresp
 use imapseq
 use imapsession
 
+// Queues a command and prints what goes to the server, or why the session refuses it.
+fn send(var s: imapsession.ImapSession, c: imapcmd.ImapCommand) [io]
+    match imapsession.queue(var s, c)
+        Ok(_)  => print(imapsession.output(var s))
+        Err(m)  => println(m)
+
 fn main() [io]
     var s = imapsession.new_session()
-    let _ = imapsession.feed(var s, "* OK [CAPABILITY IMAP4rev2] IMAP4rev2 ready\r\n")
+    imapsession.feed(var s, "* OK [CAPABILITY IMAP4rev2] IMAP4rev2 ready\r\n")
 
-    let _ = imapsession.queue(var s, imapcmd.login("alice", "secret"))
-    print(imapsession.output(var s))
+    send(var s, imapcmd.login("alice", "secret"))
     // A0001 LOGIN alice secret
-    let _ = imapsession.feed(var s, "A0001 OK LOGIN completed\r\n")
+    imapsession.feed(var s, "A0001 OK LOGIN completed\r\n")
 
-    let _ = imapsession.queue(var s, imapcmd.select("INBOX"))
-    print(imapsession.output(var s))
+    send(var s, imapcmd.select("INBOX"))
     // A0002 SELECT INBOX
-    let _ = imapsession.feed(var s, "* 172 EXISTS\r\nA0002 OK [READ-WRITE] SELECT completed\r\n")
+    imapsession.feed(var s, "* 172 EXISTS\r\nA0002 OK [READ-WRITE] SELECT completed\r\n")
 
-    let _ = imapsession.queue(var s, imapcmd.fetch(imapseq.single(12), "(UID FLAGS RFC822.SIZE)"))
-    print(imapsession.output(var s))
+    send(var s, imapcmd.fetch(imapseq.single(12), "(UID FLAGS RFC822.SIZE)"))
     // A0003 FETCH 12 (UID FLAGS RFC822.SIZE)
     let rs = imapsession.feed(var s, "* 12 FETCH (UID 4827 FLAGS (\\Seen) RFC822.SIZE 3125)\r\nA0003 OK FETCH completed\r\n")
     match imapresp.fetch_info(rs[0])
