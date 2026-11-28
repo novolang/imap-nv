@@ -15,6 +15,10 @@ stability   = "experimental"
 # makes no claim for the embedded tier.
 layer       = "core"
 
+# The values are strings, lists and boxed structures, so the package
+# allocates and makes no claim for the embedded tier.
+host_only   = true
+
 # `imaphost` is the one module that drives a transport: the functions are
 # generic over `ImapTransport[e]` and cost what the caller's transport
 # costs, and the module is named here so that its `[e]` is measured against

@@ -10,6 +10,7 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
 ### Changed
 
 - The README program calls `feed` without a binding and sends each command through a `send` function that matches the `Result` of `queue`: it prints the bytes for the server, or the message that says why the session refused the command.  No signature of the package changed.
+- The manifest declares `host_only = true`: the values are strings, lists and boxed structures, so the package allocates and makes no claim for the embedded tier, so a project at the embedded tier does not hold it.  No signature of the package changed.
 
 ## 0.1.0
 
