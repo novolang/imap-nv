@@ -24,37 +24,11 @@ pub fn utf8_decode(s: Str) -> ?[Int]
     let n = str.len(s)
     var i = 0
     while i < n
-        let b = str.byte_at_or(s, i, 0)
-        var need = 0
-        var cp = 0
-        var min = 0
-        if b < 0x80
-            cp = b
-        elif b >= 0xC2 and b <= 0xDF
-            need = 1
-            cp = b & 0x1F
-            min = 0x80
-        elif b >= 0xE0 and b <= 0xEF
-            need = 2
-            cp = b & 0x0F
-            min = 0x800
-        elif b >= 0xF0 and b <= 0xF4
-            need = 3
-            cp = b & 0x07
-            min = 0x10000
-        else
-            return None
-        if i + need >= n and need > 0
-            return None
-        for k in 1..need + 1
-            let c = str.byte_at_or(s, i + k, 0)
-            if (c & 0xC0) != 0x80
+        match utf8.decode(s, i)
+            Some(cp) => list.push(out, cp)
+            None     =>
                 return None
-            cp = (cp << 6) | (c & 0x3F)
-        if cp < min or cp > 0x10FFFF or cp >= 0xD800 and cp <= 0xDFFF
-            return None
-        list.push(out, cp)
-        i = i + need + 1
+        i = i + utf8.width(s, i)
     Some(out)
 
 // Whether a code point is printable ASCII, the characters sent as they are.

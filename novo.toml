@@ -1,6 +1,6 @@
 [package]
 name        = "imap-nv"
-version     = "0.1.1"
+version     = "0.1.2"
 description = "IMAP4rev2 for novo-lang, RFC 9051: the client side as a step a caller drives over bytes the caller moves: commands with tags, quoting and literals (LITERAL+ included), a response parser for tagged and untagged responses, response codes, LIST (extended form of RFC 5258), STATUS, FETCH with the ENVELOPE and BODYSTRUCTURE grammar, SEARCH and ESEARCH, sequence sets, IDLE, the mailbox name in UTF-8 or modified UTF-7, and a driver generic over the transport. No sockets and no TLS."
 license     = "Apache-2.0"
 stability   = "experimental"
@@ -29,7 +29,7 @@ category    = "networking"
 tags        = ["imap", "imap4rev2", "rfc9051", "email", "mailbox", "idle", "literal-plus", "sans-io"]
 repository  = "https://github.com/novolang/imap-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.23.0"
+novo        = ">= 0.26.10"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

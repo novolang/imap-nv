@@ -5,6 +5,14 @@ All notable changes to imap-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-12-02
+
+### Changed
+
+- Internal: `imapmbox.utf8_decode` walks the text with `utf8.decode` and `utf8.width` in place of its own decoder of 37 lines. Both refuse a truncated sequence, an overlong form, a surrogate and a value above U+10FFFF. No public signature and no answer changed.
+
+This release requires novo 0.26.10 or later.
+
 ## 0.1.1
 
 ### Changed
